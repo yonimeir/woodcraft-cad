@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import * as THREE from 'three';
 import {
+  AIPlanSession,
   CutOptimizerSettings,
   JigsawCut,
   Part,
@@ -13,8 +14,6 @@ import {
 } from '../types/woodcraft';
 import { getStockById } from '../data/stockLibrary';
 import { STARTER_TEMPLATES } from '../data/starterTemplates';
-import { sanitizeAndAuditGeneratedModel } from '../utils/aiProductGenerator';
-import { renderAndValidateMultiAngle } from '../utils/visualMultiAngleValidator';
 import { countPartDisconnectedIslands } from '../utils/woodMeshBuilder';
 import {
   buildSelectedAlignUnits,
@@ -92,6 +91,7 @@ interface ProjectState {
   cameraPresetRequest: { view: CameraViewPreset; timestamp: number } | null;
   room: RoomEnvironment;
   optimizerSettings: CutOptimizerSettings;
+  aiPlanSession: AIPlanSession | null;
   toasts: ToastNotice[];
   clipboardParts: Part[];
   pasteCount: number;
@@ -127,6 +127,13 @@ interface ProjectState {
   cycleSelectPart: (direction?: 1 | -1) => void;
 
   addPartFromStock: (stockId: string) => void;
+  addCustomPart: (params: {
+    length: number;
+    width: number;
+    thickness: number;
+    stockId?: string;
+    name?: string;
+  }) => void;
   updatePart: (id: string, patch: Partial<Part>, recordHistory?: boolean) => void;
   setPartPivot: (id: string, pivot: PivotAnchor) => void;
   rotatePartWithPivot: (
@@ -205,8 +212,10 @@ interface ProjectState {
   applyGeneratedProduct: (
     name: string,
     parts: Part[],
-    groups: PartGroup[]
+    groups: PartGroup[],
+    session?: AIPlanSession | null
   ) => void;
+  updateAIPlanSession: (session: AIPlanSession | null) => void;
   clearWorkspace: () => void;
   exportProjectJson: () => string;
   importProjectJson: (jsonStr: string) => boolean;
@@ -348,6 +357,7 @@ function loadInitialState(): {
   groups: PartGroup[];
   room: RoomEnvironment;
   optimizerSettings: CutOptimizerSettings;
+  aiPlanSession: AIPlanSession | null;
 } {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -370,6 +380,7 @@ function loadInitialState(): {
             ...DEFAULT_OPTIMIZER,
             ...(parsed.optimizerSettings || {}),
           },
+          aiPlanSession: parsed.aiPlanSession || null,
         };
       }
     }
@@ -384,6 +395,7 @@ function loadInitialState(): {
     groups: [],
     room: { ...DEFAULT_ROOM },
     optimizerSettings: { ...DEFAULT_OPTIMIZER },
+    aiPlanSession: null,
   };
 }
 
@@ -393,6 +405,7 @@ function saveToLocalStorage(state: {
   groups: PartGroup[];
   room: RoomEnvironment;
   optimizerSettings: CutOptimizerSettings;
+  aiPlanSession?: AIPlanSession | null;
 }) {
   try {
     localStorage.setItem(
@@ -403,6 +416,7 @@ function saveToLocalStorage(state: {
         groups: state.groups,
         room: state.room,
         optimizerSettings: state.optimizerSettings,
+        aiPlanSession: state.aiPlanSession ?? null,
       })
     );
   } catch {
@@ -432,6 +446,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   cameraPresetRequest: null,
   room: initial.room,
   optimizerSettings: initial.optimizerSettings,
+  aiPlanSession: initial.aiPlanSession,
   toasts: [],
   clipboardParts: [],
   pasteCount: 0,
@@ -636,6 +651,53 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     set({ parts: nextParts, selectedIds: [newId] });
     saveToLocalStorage({ ...get(), parts: nextParts });
     get().addToast(`נוסף רכיב: ${newPart.name}`, 'success');
+  },
+
+  addCustomPart: ({ length, width, thickness, stockId = 'pine-5x10', name }) => {
+    const stock = getStockById(stockId);
+    const cleanLen = Math.max(40, Math.min(4800, Math.round(Number(length) || 800)));
+    const cleanW = Math.max(15, Math.min(1220, Math.round(Number(width) || 95)));
+    const cleanT = Math.max(6, Math.min(300, Math.round(Number(thickness) || 45)));
+
+    get().pushHistory();
+    const count = get().parts.length + 1;
+    const newId = `custom-${Date.now().toString(36)}-${count}`;
+    const offset = ((count % 5) - 2) * 80;
+    const newPart: Part = {
+      id: newId,
+      name: name?.trim() || `קרש ${cleanT}×${cleanW} #${count}`,
+      stockId: stock.id,
+      dimensions: {
+        length: cleanLen,
+        width: cleanW,
+        thickness: cleanT,
+      },
+      miterLengthMode: 'outer',
+      position: [offset, cleanT / 2, offset],
+      rotation: [0, 0, 0],
+      pivot: { x: 0, y: 0, z: 0 },
+      allowRotationInCut: !stock.hasGrain,
+      miterStart: { enabled: false, angle: 45, axis: 'z' },
+      miterEnd: { enabled: false, angle: 45, axis: 'z' },
+      pocketHoles: {
+        enabled: false,
+        ends: 'both',
+        face: 'bottom',
+        holesPerEdge: 2,
+      },
+      dadoNotches: [],
+      groupId: null,
+      visible: true,
+      locked: false,
+    };
+
+    const nextParts = [...get().parts, newPart];
+    set({ parts: nextParts, selectedIds: [newId] });
+    saveToLocalStorage({ ...get(), parts: nextParts });
+    get().addToast(
+      `נוסף קרש מותאם: ${cleanLen}×${cleanW}×${cleanT} מ"מ`,
+      'success'
+    );
   },
 
   updatePart: (id, patch, recordHistory = true) => {
@@ -1754,18 +1816,8 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     const tmpl = STARTER_TEMPLATES.find((t) => t.id === templateId);
     if (!tmpl) return;
     get().pushHistory();
-    const rawParts: Part[] = JSON.parse(JSON.stringify(tmpl.parts));
-    const rawGroups: PartGroup[] = JSON.parse(JSON.stringify(tmpl.groups));
-
-    // Pass every template through the Geometric Sanitizer & Multi-Angle Visual Validator!
-    const sanitized = sanitizeAndAuditGeneratedModel(rawParts, rawGroups);
-    const validated = renderAndValidateMultiAngle(
-      sanitized.parts,
-      sanitized.groups
-    );
-
-    const parts = validated.parts;
-    const groups = validated.groups;
+    const parts: Part[] = JSON.parse(JSON.stringify(tmpl.parts));
+    const groups: PartGroup[] = JSON.parse(JSON.stringify(tmpl.groups));
     const room: RoomEnvironment = tmpl.room
       ? { ...get().room, ...tmpl.room }
       : { ...get().room, enabled: false };
@@ -1775,6 +1827,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       parts,
       groups,
       room,
+      aiPlanSession: null,
       selectedIds: parts[0] ? [parts[0].id] : [],
       activeNotePartId: null,
       activeSnapLines: [],
@@ -1785,18 +1838,23 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       parts,
       groups,
       room,
+      aiPlanSession: null,
     });
-    get().addToast(`נטענה ואומתה ויזואלית תבנית: ${tmpl.name}`, 'success');
+    get().addToast(`נטענה תבנית: ${tmpl.name}`, 'success');
   },
 
-  applyGeneratedProduct: (name, parts, groups) => {
+  applyGeneratedProduct: (name, parts, groups, session = null) => {
     get().pushHistory();
     const clonedParts: Part[] = JSON.parse(JSON.stringify(parts));
     const clonedGroups: PartGroup[] = JSON.parse(JSON.stringify(groups));
+    const clonedSession: AIPlanSession | null = session
+      ? JSON.parse(JSON.stringify(session))
+      : get().aiPlanSession;
     set({
       projectName: name,
       parts: clonedParts,
       groups: clonedGroups,
+      aiPlanSession: clonedSession,
       selectedIds: clonedParts[0] ? [clonedParts[0].id] : [],
       activeNotePartId: null,
       activeSnapLines: [],
@@ -1806,11 +1864,17 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       projectName: name,
       parts: clonedParts,
       groups: clonedGroups,
+      aiPlanSession: clonedSession,
     });
     get().addToast(
-      `ג'ונרט ואומת בהצלחה: "${name}" (${clonedParts.length} חלקים)`,
+      `התוכנית "${name}" נטענה למשטח העבודה (${clonedParts.length} חלקים)`,
       'success'
     );
+  },
+
+  updateAIPlanSession: (session) => {
+    set({ aiPlanSession: session });
+    saveToLocalStorage({ ...get(), aiPlanSession: session });
   },
 
   clearWorkspace: () => {
@@ -1821,6 +1885,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       parts: [],
       groups: [],
       room: cleanRoom,
+      aiPlanSession: null,
       selectedIds: [],
       activeNotePartId: null,
       activeSnapLines: [],
@@ -1831,22 +1896,25 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
       parts: [],
       groups: [],
       room: cleanRoom,
+      aiPlanSession: null,
     });
     get().addToast('משטח העבודה נוקה לחלוטין', 'info');
   },
 
   exportProjectJson: () => {
-    const { projectName, parts, groups, room, optimizerSettings } = get();
+    const { projectName, parts, groups, room, optimizerSettings, aiPlanSession } =
+      get();
     void resolvePartLengths;
     return JSON.stringify(
       {
-        version: '1.0',
+        version: '2.0',
         projectName,
         exportedAt: new Date().toISOString(),
         parts,
         groups,
         room,
         optimizerSettings,
+        aiPlanSession,
       },
       null,
       2
@@ -1867,6 +1935,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
           ...DEFAULT_OPTIMIZER,
           ...(parsed.optimizerSettings || {}),
         },
+        aiPlanSession: parsed.aiPlanSession || null,
       };
       set({
         ...nextState,

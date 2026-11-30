@@ -11,6 +11,7 @@ import {
 } from '../../utils/woodMeshBuilder';
 import {
   getPartQuaternion,
+  getPartWorldBounds,
   resolvePartLengths,
 } from '../../utils/geometryAndEngineering';
 
@@ -310,8 +311,33 @@ export const WoodPartMesh: React.FC<Props> = ({
     }
   }
 
+  const worldBounds = getPartWorldBounds(part);
+  const floorClearanceMm = worldBounds.min[1];
+
   return (
-    <group position={part.position} quaternion={quat}>
+    <>
+      {/* Subtle vertical footprint shadow on Y=0 floor when elevated so height is immediately felt */}
+      {floorClearanceMm > 3 && (
+        <mesh
+          rotation={[-Math.PI / 2, 0, 0]}
+          position={[worldBounds.center[0], 0.35, worldBounds.center[2]]}
+          raycast={() => null}
+        >
+          <planeGeometry
+            args={[
+              Math.max(16, worldBounds.size[0] * 0.96),
+              Math.max(16, worldBounds.size[2] * 0.96),
+            ]}
+          />
+          <meshBasicMaterial
+            color="#0f172a"
+            transparent
+            opacity={Math.max(0.04, 0.14 - floorClearanceMm / 16000)}
+            depthWrite={false}
+          />
+        </mesh>
+      )}
+      <group position={part.position} quaternion={quat}>
       <mesh
         geometry={geometry}
         castShadow
@@ -394,6 +420,7 @@ export const WoodPartMesh: React.FC<Props> = ({
           </button>
         </Html>
       )}
-    </group>
+      </group>
+    </>
   );
 };

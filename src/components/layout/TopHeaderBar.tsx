@@ -4,7 +4,7 @@ import { useProjectStore, ToolPopoverType } from '../../store/useProjectStore';
 import { buildPartGeometry } from '../../utils/woodMeshBuilder';
 import { getPartQuaternion } from '../../utils/geometryAndEngineering';
 import { TemplatesModal } from '../modals/TemplatesModal';
-import { ProductGeneratorModal } from '../modals/ProductGeneratorModal';
+import { AIPlanStudioModal } from '../modals/AIPlanStudioModal';
 import {
   Box,
   ClipboardPaste,
@@ -50,6 +50,7 @@ export const TopHeaderBar: React.FC = () => {
   const projectName = useProjectStore((s) => s.projectName);
   const setProjectName = useProjectStore((s) => s.setProjectName);
   const parts = useProjectStore((s) => s.parts);
+  const aiPlanSession = useProjectStore((s) => s.aiPlanSession);
   const selectedIds = useProjectStore((s) => s.selectedIds);
   const activeView = useProjectStore((s) => s.activeView);
   const setActiveView = useProjectStore((s) => s.setActiveView);
@@ -260,15 +261,15 @@ export const TopHeaderBar: React.FC = () => {
 
             <div className="h-5 w-px bg-slate-200 mx-0.5" />
 
-            {/* AI Generator */}
+            {/* AI Plan Studio */}
             <button
               type="button"
               onClick={() => setGeneratorOpen(true)}
-              className="h-8 bg-amber-500 hover:bg-amber-400 text-slate-950 px-3 rounded-lg text-xs font-extrabold flex items-center gap-1.5 shadow-2xs cursor-pointer"
-              title="מחולל מוצרים ויועץ שאריות"
+              className="relative h-8 bg-amber-500 hover:bg-amber-400 text-slate-950 px-3 rounded-lg text-xs font-extrabold flex items-center gap-1.5 shadow-2xs cursor-pointer"
+              title="סטודיו תכנון AI ויועץ שאריות"
             >
               <IconAiBlueprint size={16} />
-              <span>מחולל הנדסי</span>
+              <span>{aiPlanSession ? 'סטודיו AI (פעיל)' : 'סטודיו AI'}</span>
             </button>
 
             {/* Validated Templates */}
@@ -794,7 +795,7 @@ export const TopHeaderBar: React.FC = () => {
         isOpen={templatesOpen}
         onClose={() => setTemplatesOpen(false)}
       />
-      <ProductGeneratorModal
+      <AIPlanStudioModal
         isOpen={generatorOpen}
         onClose={() => setGeneratorOpen(false)}
       />

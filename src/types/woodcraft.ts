@@ -145,6 +145,10 @@ export interface Part {
   detachedFragmentIndex?: number;
   /** Indices of severed 3D mesh fragments that have been split out into separate selectable Parts */
   excludedFragmentIndices?: number[];
+  /** Optional step number (1..N) in IKEA-style assembly guide */
+  assemblyStep?: number;
+  /** Optional directional vector in mm for Exploded View animation */
+  explodeOffset?: [number, number, number];
   groupId: string | null;
   visible: boolean;
   locked: boolean;
@@ -324,4 +328,55 @@ export interface ToastNotice {
   id: string;
   type: 'info' | 'warning' | 'success';
   message: string;
+}
+
+export interface AIParamSpec {
+  key: string;
+  labelHe: string;
+  unit?: 'mm' | 'cm' | 'deg' | 'qty';
+  min: number;
+  max: number;
+  step: number;
+  defaultValue: number;
+}
+
+export interface AIAssemblyStep {
+  stepNumber: number;
+  titleHe: string;
+  instructionHe: string;
+  partIds: string[];
+}
+
+export interface AIClarifyingQuestion {
+  id: string;
+  questionHe: string;
+  options: string[];
+  recommendedIndex?: number;
+}
+
+export interface AIChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  textHe: string;
+  imageDataUrl?: string;
+  timestamp: number;
+}
+
+export interface AIPlanSession {
+  productName: string;
+  engineeringSummaryHe: string;
+  dslCode: string;
+  paramSpecs: AIParamSpec[];
+  paramValues: Record<string, number>;
+  assemblySteps: AIAssemblyStep[];
+  chatHistory: AIChatTurn[];
+  availableStockText?: string;
+  useRoomBounds?: boolean;
+  qualityMode: 'max' | 'fast';
+  lastAuditSummary?: {
+    physicsPassed: boolean;
+    visionPassed: boolean;
+    repairsCount: number;
+    notesHe: string[];
+  };
 }

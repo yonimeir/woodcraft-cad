@@ -27,7 +27,9 @@ export function generateCutListGroups(parts: Part[]): {
   groups: CutListGroup[];
   partIdToLabel: Record<string, string>;
 } {
-  const visibleParts = parts.filter((p) => p.visible);
+  const visibleParts = parts.filter(
+    (p) => p.visible && p.detachedFragmentIndex === undefined
+  );
   const map = new Map<string, CutListGroup>();
   const partIdToLabel: Record<string, string> = {};
 
@@ -40,6 +42,11 @@ export function generateCutListGroups(parts: Part[]): {
     const t = Math.round(part.dimensions.thickness);
     const mStart = part.miterStart.enabled ? Math.round(part.miterStart.angle) : 0;
     const mEnd = part.miterEnd.enabled ? Math.round(part.miterEnd.angle) : 0;
+    const isCustomSection =
+      stock.category === 'lumber' && (w !== stock.width || t !== stock.thickness);
+    const resolvedStockName = isCustomSection
+      ? `קורה מותאמת (${t}×${w} מ"מ)`
+      : stock.name;
 
     const key = [
       part.stockId,
@@ -68,7 +75,7 @@ export function generateCutListGroups(parts: Part[]): {
       map.set(key, {
         label: '',
         stockId: part.stockId,
-        stockName: stock.name,
+        stockName: resolvedStockName,
         category: stock.category,
         quantity: 1,
         cutLengthMm: cutLen,
@@ -116,7 +123,7 @@ export function optimizeLumber1D(
   settings: CutOptimizerSettings
 ): LumberStockBar[] {
   const visibleLumber = parts.filter((p) => {
-    if (!p.visible) return false;
+    if (!p.visible || p.detachedFragmentIndex !== undefined) return false;
     const stock = getStockById(p.stockId);
     return stock.category === 'lumber';
   });
@@ -263,7 +270,7 @@ export function optimizeSheets2D(
   settings: CutOptimizerSettings
 ): SheetStockBoard[] {
   const visibleSheets = parts.filter((p) => {
-    if (!p.visible) return false;
+    if (!p.visible || p.detachedFragmentIndex !== undefined) return false;
     const stock = getStockById(p.stockId);
     return stock.category === 'sheet';
   });

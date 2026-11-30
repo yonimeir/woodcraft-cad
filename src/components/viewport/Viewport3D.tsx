@@ -264,21 +264,36 @@ export const Viewport3D: React.FC = () => {
 
         <ambientLight intensity={0.88} />
         <directionalLight
-          position={[1800, 3200, 1600]}
+          position={[320, 3600, 320]}
           intensity={1.1}
           castShadow
           shadow-mapSize-width={2048}
           shadow-mapSize-height={2048}
+          shadow-camera-left={-1800}
+          shadow-camera-right={1800}
+          shadow-camera-top={1800}
+          shadow-camera-bottom={-1800}
+          shadow-camera-near={100}
+          shadow-camera-far={7500}
+          shadow-bias={-0.0003}
         />
         <directionalLight position={[-1600, 1400, -1400]} intensity={0.45} />
 
-        {/* Tinkercad-Style Bright Light-Blue Workplane Surface & Grid */}
+        {/* Tinkercad-Style Bright Light-Blue Workplane Surface & Floor Shadow Receiver */}
         <mesh
           rotation={[-Math.PI / 2, 0, 0]}
           position={[0, -1, 0]}
         >
           <planeGeometry args={[3000, 3000]} />
           <meshBasicMaterial color="#f0f9ff" />
+        </mesh>
+        <mesh
+          rotation={[-Math.PI / 2, 0, 0]}
+          position={[0, 0.2, 0]}
+          receiveShadow
+        >
+          <planeGeometry args={[3000, 3000]} />
+          <shadowMaterial transparent opacity={0.12} color="#0f172a" />
         </mesh>
 
         <Grid

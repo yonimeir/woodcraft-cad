@@ -1,8 +1,8 @@
 import React, { useMemo } from 'react';
 import { STARTER_TEMPLATES } from '../../data/starterTemplates';
 import { useProjectStore } from '../../store/useProjectStore';
-import { sanitizeAndAuditGeneratedModel } from '../../utils/aiProductGenerator';
-import { renderAndValidateMultiAngle } from '../../utils/visualMultiAngleValidator';
+import { auditCarpentryPhysics } from '../../utils/carpentryPhysicsAuditor';
+import { renderDiagnosticCompositeSheet } from '../../utils/visualMultiAngleValidator';
 import { Check, CheckCircle2, Trash2, X } from 'lucide-react';
 import { IconTemplatesGrid } from '../icons/WoodCraftIcons';
 
@@ -19,16 +19,18 @@ export const TemplatesModal: React.FC<Props> = ({ isOpen, onClose }) => {
   const validatedTemplates = useMemo(() => {
     if (!isOpen) return [];
     return STARTER_TEMPLATES.map((tmpl) => {
-      const sanitized = sanitizeAndAuditGeneratedModel(tmpl.parts, tmpl.groups);
-      const validated = renderAndValidateMultiAngle(
-        sanitized.parts,
-        sanitized.groups
+      const physics = auditCarpentryPhysics(tmpl.parts, tmpl.groups);
+      const sheet = renderDiagnosticCompositeSheet(
+        physics.groundedParts,
+        tmpl.groups,
+        physics.illegalCollisions
       );
       return {
         ...tmpl,
-        parts: validated.parts,
-        groups: validated.groups,
-        visualReport: validated.visualReport,
+        parts: physics.groundedParts,
+        isoUrl: sheet.quadrantUrls.iso,
+        frontUrl: sheet.quadrantUrls.front,
+        passed: physics.passed,
       };
     });
   }, [isOpen]);
@@ -55,13 +57,6 @@ export const TemplatesModal: React.FC<Props> = ({ isOpen, onClose }) => {
 
         <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-3.5 overflow-y-auto flex-1 bg-slate-50/40">
           {validatedTemplates.map((tmpl) => {
-            const isoShot = tmpl.visualReport.screenshots.find(
-              (s) => s.id === 'iso'
-            );
-            const frontShot = tmpl.visualReport.screenshots.find(
-              (s) => s.id === 'front'
-            );
-
             return (
               <div
                 key={tmpl.id}
@@ -79,16 +74,16 @@ export const TemplatesModal: React.FC<Props> = ({ isOpen, onClose }) => {
                     </span>
                     <span className="text-[11px] font-mono tabular-nums text-emerald-600 font-bold flex items-center gap-1">
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      {tmpl.visualReport.overallVisualScorePct}%
+                      <span>מאומת</span>
                     </span>
                   </div>
 
                   {/* 3D Screenshots Preview */}
                   <div className="grid grid-cols-2 gap-2">
-                    {isoShot && (
+                    {tmpl.isoUrl && (
                       <div className="bg-slate-50 border border-slate-200 rounded-lg overflow-hidden relative aspect-[380/240]">
                         <img
-                          src={isoShot.dataUrl}
+                          src={tmpl.isoUrl}
                           alt={tmpl.name}
                           className="w-full h-full object-contain"
                         />
@@ -97,10 +92,10 @@ export const TemplatesModal: React.FC<Props> = ({ isOpen, onClose }) => {
                         </span>
                       </div>
                     )}
-                    {frontShot && (
+                    {tmpl.frontUrl && (
                       <div className="bg-slate-50 border border-slate-200 rounded-lg overflow-hidden relative aspect-[380/240]">
                         <img
-                          src={frontShot.dataUrl}
+                          src={tmpl.frontUrl}
                           alt={tmpl.name}
                           className="w-full h-full object-contain"
                         />

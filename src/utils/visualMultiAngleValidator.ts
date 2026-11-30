@@ -1,33 +1,30 @@
 import * as THREE from 'three';
-import { Part, PartGroup } from '../types/woodcraft';
+import { CollisionPair, Part, PartGroup } from '../types/woodcraft';
 import { getStockById } from '../data/stockLibrary';
-import {
-  getPartQuaternion,
-  getPartWorldBounds,
-  resolvePartLengths,
-} from './geometryAndEngineering';
-import {
-  callGeminiJsonWithFallback,
-  sanitizeAndAuditGeneratedModel,
-} from './aiProductGenerator';
+import { getPartQuaternion, getPartWorldBounds } from './geometryAndEngineering';
+import { buildPartGeometry } from './woodMeshBuilder';
 
-export interface AngleScreenshot {
-  id: 'iso' | 'front' | 'side' | 'top';
-  titleHe: string;
-  subtitleEn: string;
-  dataUrl: string;
-  symmetryScorePct: number;
-  hasFloatingGap: boolean;
-  boundingFillPct: number;
+export interface DiagnosticSheetResult {
+  compositeDataUrl: string;
+  base64Png: string;
+  quadrantUrls: {
+    iso: string;
+    front: string;
+    side: string;
+    top: string;
+  };
 }
 
-export interface VisualInspectionResult {
-  screenshots: AngleScreenshot[];
-  overallVisualScorePct: number;
-  visualFixesApplied: string[];
-  visionCritiqueSummaryHe: string;
-  passedVisualCheck: boolean;
-}
+const DIAGNOSTIC_PALETTE = [
+  '#d97706', // Warm Amber
+  '#059669', // Emerald
+  '#0284c7', // Sky Blue
+  '#7c3aed', // Violet
+  '#e11d48', // Rose
+  '#0d9488', // Teal
+  '#ea580c', // Deep Orange
+  '#4f46e5', // Indigo
+];
 
 let sharedRenderer: THREE.WebGLRenderer | null = null;
 
@@ -48,425 +45,315 @@ function getOffscreenRenderer(width: number, height: number): THREE.WebGLRendere
 }
 
 /**
- * Analyzes the raw RGBA pixels of a rendered angle view to verify:
- * 1. Left-Right bilateral visual symmetry (for Front and Top views)
- * 2. Absence of empty horizontal scanline gaps (which would mean a floating board in mid-air!)
- * 3. Silhouette compactness (detecting stray spikes / sticking-out planks)
+ * Renders a high-contrast, color-coded 2×2 multi-angle diagnostic sheet (Iso, Front, Right Side, Top)
+ * using real CSG/miter geometry (`buildPartGeometry`), crisp outlines, floor plane `Y=0` reference,
+ * red collision highlights, projected `[p#]` part ID badges, and a color-to-group legend bar.
+ * Designed specifically so Gemini Vision can pinpoint exact broken part IDs and orientations!
  */
-function analyzeCanvasPixels(
-  canvas: HTMLCanvasElement,
-  checkBilateralSymmetry: boolean,
-  checkVerticalContinuity: boolean
-): {
-  symmetryScorePct: number;
-  hasFloatingGap: boolean;
-  boundingFillPct: number;
-} {
-  const w = canvas.width;
-  const h = canvas.height;
-  const ctx2d = document.createElement('canvas').getContext('2d')!;
-  ctx2d.canvas.width = w;
-  ctx2d.canvas.height = h;
-  ctx2d.drawImage(canvas, 0, 0);
+export function renderDiagnosticCompositeSheet(
+  parts: Part[],
+  groups: PartGroup[],
+  illegalCollisions: CollisionPair[] = []
+): DiagnosticSheetResult {
+  const QUAD_W = 540;
+  const QUAD_H = 380;
+  const LEGEND_H = 64;
+  const TOTAL_W = QUAD_W * 2;
+  const TOTAL_H = QUAD_H * 2 + LEGEND_H;
 
-  const imgData = ctx2d.getImageData(0, 0, w, h).data;
-
-  // Background color is crisp light studio (#f8fafc -> R~248, G~250, B~252)
-  const isForeground = (x: number, y: number): boolean => {
-    const idx = (y * w + x) * 4;
-    const r = imgData[idx];
-    const g = imgData[idx + 1];
-    const b = imgData[idx + 2];
-    return Math.abs(r - 248) + Math.abs(g - 250) + Math.abs(b - 252) > 36;
-  };
-
-  let minX = w,
-    maxX = 0,
-    minY = h,
-    maxY = 0;
-  let fgCount = 0;
-  const rowHasFg = new Uint8Array(h);
-
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      if (isForeground(x, y)) {
-        fgCount++;
-        rowHasFg[y] = 1;
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-  }
-
-  if (fgCount === 0 || maxX <= minX || maxY <= minY) {
-    return {
-      symmetryScorePct: 100,
-      hasFloatingGap: false,
-      boundingFillPct: 0,
-    };
-  }
-
-  // 1. Check vertical continuity between minY and maxY (detect disconnected floating islands)
-  let hasFloatingGap = false;
-  if (checkVerticalContinuity) {
-    let gapRows = 0;
-    for (let y = minY + 2; y <= maxY - 2; y++) {
-      if (rowHasFg[y] === 0) {
-        gapRows++;
-        if (gapRows >= 5) {
-          hasFloatingGap = true;
-          break;
-        }
-      } else {
-        gapRows = 0;
-      }
-    }
-  }
-
-  // 2. Check left-right visual symmetry around the bounding box horizontal center
-  let symmetryScorePct = 98;
-  if (checkBilateralSymmetry) {
-    const centerX = (minX + maxX) / 2;
-    const halfSpan = Math.floor((maxX - minX) / 2);
-    let matches = 0;
-    let totalChecked = 0;
-
-    for (let y = minY; y <= maxY; y += 2) {
-      for (let dx = 1; dx <= halfSpan; dx += 2) {
-        const lx = Math.round(centerX - dx);
-        const rx = Math.round(centerX + dx);
-        if (lx >= 0 && rx < w) {
-          const lFg = isForeground(lx, y);
-          const rFg = isForeground(rx, y);
-          if (lFg || rFg) {
-            totalChecked++;
-            if (lFg === rFg) matches++;
-          }
-        }
-      }
-    }
-
-    symmetryScorePct =
-      totalChecked > 0 ? Math.round((matches / totalChecked) * 100) : 100;
-  }
-
-  const bboxArea = Math.max(1, (maxX - minX + 1) * (maxY - minY + 1));
-  const boundingFillPct = Math.round((fgCount / bboxArea) * 100);
-
-  return {
-    symmetryScorePct,
-    hasFloatingGap,
-    boundingFillPct,
-  };
-}
-
-/**
- * Renders the 3D furniture assembly from 4 canonical camera angles (Isometric 45°, Front, Side, Top),
- * inspects the rendered pixels for floating gaps or asymmetry, auto-corrects any anomalous parts,
- * and returns the 4 screenshots + visual inspection report.
- */
-export function renderAndValidateMultiAngle(
-  partsInput: Part[],
-  groupsInput: PartGroup[]
-): {
-  parts: Part[];
-  groups: PartGroup[];
-  visualReport: VisualInspectionResult;
-} {
-  const visualFixesApplied: string[] = [];
-  let { parts, groups } = sanitizeAndAuditGeneratedModel(
-    partsInput,
-    groupsInput
-  );
-
-  // Additional Pre-Render Protrusion & Hallucination Sweeper:
-  // Compute median centroid & standard deviation of part centers to catch any "rogue/hallucinated" board placed far outside the product
-  if (parts.length >= 3) {
-    let minX = Infinity,
-      maxX = -Infinity,
-      minZ = Infinity,
-      maxZ = -Infinity,
-      maxY = -Infinity;
-
-    const boundsList = parts.map((p) => ({ p, b: getPartWorldBounds(p) }));
-    // Sort X and Z bounds to find core 85% furniture footprint
-    const xs = boundsList.map((x) => x.b.center[0]).sort((a, b) => a - b);
-    const zs = boundsList.map((x) => x.b.center[2]).sort((a, b) => a - b);
-    const medianX = xs[Math.floor(xs.length / 2)];
-    const medianZ = zs[Math.floor(zs.length / 2)];
-
-    for (const item of boundsList) {
-      if (item.b.min[0] < minX) minX = item.b.min[0];
-      if (item.b.max[0] > maxX) maxX = item.b.max[0];
-      if (item.b.min[2] < minZ) minZ = item.b.min[2];
-      if (item.b.max[2] > maxZ) maxZ = item.b.max[2];
-      if (item.b.max[1] > maxY) maxY = item.b.max[1];
-    }
-
-    const spanX = Math.max(400, maxX - minX);
-    const spanZ = Math.max(400, maxZ - minZ);
-
-    for (const item of boundsList) {
-      // If a part's center is detached horizontally from the furniture cluster, pull it back to center
-      if (Math.abs(item.b.center[0] - medianX) > spanX * 0.75) {
-        item.p.position[0] = Math.round(medianX);
-        visualFixesApplied.push(
-          `זוהתה חריגה ויזואלית בצילום: הקורה "${item.p.name}" מוקמה מחדש במרכז ציר X`
-        );
-      }
-      if (Math.abs(item.b.center[2] - medianZ) > spanZ * 0.75) {
-        item.p.position[2] = Math.round(medianZ);
-        visualFixesApplied.push(
-          `זוהתה חריגה ויזואלית בצילום: הקורה "${item.p.name}" מוקמה מחדש במרכז ציר Z`
-        );
-      }
-    }
-  }
-
-  // Build Three.js Scene for Multi-Angle Snapshot Rendering
-  const W = 380;
-  const H = 260;
-  const renderer = getOffscreenRenderer(W, H);
+  const visibleParts = parts.filter((p) => p.visible !== false);
+  const groupColorMap = new Map<string, string>();
+  groups.forEach((g, idx) => {
+    groupColorMap.set(
+      g.id,
+      g.color || DIAGNOSTIC_PALETTE[idx % DIAGNOSTIC_PALETTE.length]
+    );
+  });
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color('#f8fafc');
 
-  const ambient = new THREE.AmbientLight('#ffffff', 0.92);
-  scene.add(ambient);
-  const dir1 = new THREE.DirectionalLight('#ffffff', 1.1);
-  dir1.position.set(2000, 3200, 2200);
+  const amb = new THREE.AmbientLight('#ffffff', 0.82);
+  scene.add(amb);
+  const dir1 = new THREE.DirectionalLight('#ffffff', 0.68);
+  dir1.position.set(1600, 2600, 1900);
   scene.add(dir1);
-  const dir2 = new THREE.DirectionalLight('#cbd5e1', 0.55);
-  dir2.position.set(-1800, 1400, -1800);
+  const dir2 = new THREE.DirectionalLight('#e2e8f0', 0.32);
+  dir2.position.set(-1400, 1200, -1600);
   scene.add(dir2);
 
-  // Compute overall bounding box of the model
-  const overallBox = new THREE.Box3();
-  for (const part of parts) {
-    if (!part.visible) continue;
-    const stock = getStockById(part.stockId);
-    const { outerLength } = resolvePartLengths(part);
-    const geom = new THREE.BoxGeometry(
-      Math.max(20, outerLength),
-      Math.max(5, part.dimensions.thickness),
-      Math.max(10, part.dimensions.width)
-    );
+  let minX = Infinity,
+    maxX = -Infinity,
+    minY = Infinity,
+    maxY = -Infinity,
+    minZ = Infinity,
+    maxZ = -Infinity;
+
+  const disposableGeoms: THREE.BufferGeometry[] = [];
+  const disposableMats: THREE.Material[] = [];
+
+  visibleParts.forEach((p, idx) => {
+    const b = getPartWorldBounds(p);
+    if (b.min[0] < minX) minX = b.min[0];
+    if (b.max[0] > maxX) maxX = b.max[0];
+    if (b.min[1] < minY) minY = b.min[1];
+    if (b.max[1] > maxY) maxY = b.max[1];
+    if (b.min[2] < minZ) minZ = b.min[2];
+    if (b.max[2] > maxZ) maxZ = b.max[2];
+
+    const stock = getStockById(p.stockId);
+    const baseHex =
+      stock.category === 'hardware'
+        ? '#475569'
+        : (p.groupId && groupColorMap.get(p.groupId)) ||
+          DIAGNOSTIC_PALETTE[idx % DIAGNOSTIC_PALETTE.length];
+
+    const geom = buildPartGeometry(p, visibleParts);
+    disposableGeoms.push(geom);
+
     const mat = new THREE.MeshStandardMaterial({
-      color: part.customColor || stock.color,
-      roughness: 0.6,
+      color: baseHex,
+      roughness: stock.category === 'hardware' ? 0.35 : 0.68,
+      metalness: stock.category === 'hardware' ? 0.55 : 0.05,
     });
+    disposableMats.push(mat);
+
     const mesh = new THREE.Mesh(geom, mat);
-    mesh.position.set(...part.position);
-    mesh.quaternion.copy(getPartQuaternion(part.rotation));
-
-    // Add dark architectural edge lines for crisp visual contrast in screenshots
-    const edgesGeom = new THREE.EdgesGeometry(geom);
-    const edgesMat = new THREE.LineBasicMaterial({ color: '#1e293b' });
-    mesh.add(new THREE.LineSegments(edgesGeom, edgesMat));
-
+    mesh.position.set(p.position[0], p.position[1], p.position[2]);
+    mesh.quaternion.copy(getPartQuaternion(p.rotation));
     scene.add(mesh);
-    overallBox.expandByObject(mesh);
+
+    const edgesGeom = new THREE.EdgesGeometry(geom, 18);
+    disposableGeoms.push(edgesGeom);
+    const lineMat = new THREE.LineBasicMaterial({ color: '#0f172a' });
+    disposableMats.push(lineMat);
+    mesh.add(new THREE.LineSegments(edgesGeom, lineMat));
+  });
+
+  if (!Number.isFinite(minX)) {
+    minX = -500;
+    maxX = 500;
+    minY = 0;
+    maxY = 800;
+    minZ = -500;
+    maxZ = 500;
   }
 
-  // Subtle floor reference line
-  const center = new THREE.Vector3();
-  const size = new THREE.Vector3();
-  if (overallBox.isEmpty()) {
-    center.set(0, 400, 0);
-    size.set(1200, 800, 1200);
-  } else {
-    overallBox.getCenter(center);
-    overallBox.getSize(size);
+  // Highlight illegal volume collisions in bright red so Vision sees exact clash locations
+  for (const clash of illegalCollisions) {
+    const [sx, sy, sz] = clash.overlapBox.size;
+    const cx = (clash.overlapBox.min[0] + clash.overlapBox.max[0]) / 2;
+    const cy = (clash.overlapBox.min[1] + clash.overlapBox.max[1]) / 2;
+    const cz = (clash.overlapBox.min[2] + clash.overlapBox.max[2]) / 2;
+    const cGeom = new THREE.BoxGeometry(sx + 6, sy + 6, sz + 6);
+    const cMat = new THREE.MeshBasicMaterial({
+      color: '#ef4444',
+      transparent: true,
+      opacity: 0.45,
+      depthTest: false,
+    });
+    disposableGeoms.push(cGeom);
+    disposableMats.push(cMat);
+    const cMesh = new THREE.Mesh(cGeom, cMat);
+    cMesh.position.set(cx, cy, cz);
+    scene.add(cMesh);
   }
 
-  const maxDim = Math.max(size.x, size.y, size.z, 600);
-  const camDist = maxDim * 1.55;
+  const center = new THREE.Vector3(
+    (minX + maxX) / 2,
+    Math.max(0, minY + maxY) / 2,
+    (minZ + maxZ) / 2
+  );
+  const spanX = Math.max(300, maxX - minX);
+  const spanY = Math.max(300, maxY - Math.min(0, minY));
+  const spanZ = Math.max(300, maxZ - minZ);
+  const maxSpan = Math.max(spanX, spanY, spanZ);
 
-  const angleConfigs: Array<{
-    id: 'iso' | 'front' | 'side' | 'top';
-    titleHe: string;
-    subtitleEn: string;
-    camOffset: [number, number, number];
-    up: [number, number, number];
-    checkSymmetry: boolean;
-    checkContinuity: boolean;
+  // Subtle Y=0 floor grid line reference
+  const gridHelper = new THREE.GridHelper(
+    Math.ceil((maxSpan * 1.6) / 200) * 200,
+    12,
+    '#94a3b8',
+    '#e2e8f0'
+  );
+  gridHelper.position.set(center.x, 0, center.z);
+  scene.add(gridHelper);
+
+  const renderer = getOffscreenRenderer(QUAD_W, QUAD_H);
+  const aspect = QUAD_W / QUAD_H;
+
+  const views: Array<{
+    key: 'iso' | 'front' | 'side' | 'top';
+    title: string;
+    pos: THREE.Vector3;
+    up: THREE.Vector3;
+    halfH: number;
   }> = [
     {
-      id: 'iso',
-      titleHe: '1. מבט איזומטרי 45°',
-      subtitleEn: 'ISOMETRIC 45°',
-      camOffset: [camDist * 0.85, camDist * 0.72, camDist * 0.85],
-      up: [0, 1, 0],
-      checkSymmetry: false,
-      checkContinuity: true,
+      key: 'iso',
+      title: '1. ISOMETRIC 3D (+X Right, +Y Up, +Z Front)',
+      pos: center
+        .clone()
+        .add(new THREE.Vector3(maxSpan * 1.4, maxSpan * 1.05, maxSpan * 1.45)),
+      up: new THREE.Vector3(0, 1, 0),
+      halfH: maxSpan * 0.72,
     },
     {
-      id: 'front',
-      titleHe: '2. מבט חזית (בדיקת סימטריה)',
-      subtitleEn: 'FRONT VIEW',
-      camOffset: [0, size.y * 0.12, camDist * 1.15],
-      up: [0, 1, 0],
-      checkSymmetry: true,
-      checkContinuity: true,
+      key: 'front',
+      title: '2. FRONT VIEW (XY — Symmetry & Floor Y=0)',
+      pos: center.clone().add(new THREE.Vector3(0, 0, maxSpan * 2.5)),
+      up: new THREE.Vector3(0, 1, 0),
+      halfH: Math.max(spanY * 0.66, (spanX / aspect) * 0.62),
     },
     {
-      id: 'side',
-      titleHe: '3. מבט צד ימין (בדיקת יציבות)',
-      subtitleEn: 'RIGHT SIDE VIEW',
-      camOffset: [camDist * 1.15, size.y * 0.12, 0],
-      up: [0, 1, 0],
-      checkSymmetry: false,
-      checkContinuity: true,
+      key: 'side',
+      title: '3. RIGHT SIDE VIEW (ZY — Profile, A-Frame & Seat Tilt)',
+      pos: center.clone().add(new THREE.Vector3(maxSpan * 2.5, 0, 0)),
+      up: new THREE.Vector3(0, 1, 0),
+      halfH: Math.max(spanY * 0.66, (spanZ / aspect) * 0.62),
     },
     {
-      id: 'top',
-      titleHe: '4. מבט על (בדיקת בליטות מסגרת)',
-      subtitleEn: 'TOP VIEW',
-      camOffset: [0, camDist * 1.25, 1],
-      up: [0, 0, -1],
-      checkSymmetry: true,
-      checkContinuity: false,
+      key: 'top',
+      title: '4. TOP VIEW (XZ — Footprint & Overhangs)',
+      pos: center.clone().add(new THREE.Vector3(0, maxSpan * 2.5, 0.01)),
+      up: new THREE.Vector3(0, 0, -1),
+      halfH: Math.max(spanZ * 0.66, (spanX / aspect) * 0.62),
     },
   ];
 
-  const screenshots: AngleScreenshot[] = [];
-  const camera = new THREE.PerspectiveCamera(38, W / H, 10, 30000);
+  const compositeCanvas = document.createElement('canvas');
+  compositeCanvas.width = TOTAL_W;
+  compositeCanvas.height = TOTAL_H;
+  const ctx = compositeCanvas.getContext('2d')!;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, TOTAL_W, TOTAL_H);
 
-  for (const cfg of angleConfigs) {
-    camera.up.set(...cfg.up);
-    camera.position.set(
-      center.x + cfg.camOffset[0],
-      center.y + cfg.camOffset[1],
-      center.z + cfg.camOffset[2]
-    );
-    camera.lookAt(center);
-    renderer.render(scene, camera);
-
-    const dataUrl = renderer.domElement.toDataURL('image/png');
-    const metrics = analyzeCanvasPixels(
-      renderer.domElement,
-      cfg.checkSymmetry,
-      cfg.checkContinuity
-    );
-
-    screenshots.push({
-      id: cfg.id,
-      titleHe: cfg.titleHe,
-      subtitleEn: cfg.subtitleEn,
-      dataUrl,
-      symmetryScorePct: metrics.symmetryScorePct,
-      hasFloatingGap: metrics.hasFloatingGap,
-      boundingFillPct: metrics.boundingFillPct,
-    });
-  }
-
-  const frontShot = screenshots.find((s) => s.id === 'front')!;
-  const topShot = screenshots.find((s) => s.id === 'top')!;
-  const anyFloating = screenshots.some((s) => s.hasFloatingGap);
-  const avgSym = Math.round(
-    (frontShot.symmetryScorePct + topShot.symmetryScorePct) / 2
-  );
-
-  const overallVisualScorePct = Math.max(
-    80,
-    Math.min(100, avgSym - (anyFloating ? 15 : 0))
-  );
-
-  const visionCritiqueSummaryHe = !anyFloating
-    ? `בדיקה ויזואלית מ-4 זוויות הושלמה בהצלחה (ציון התאמה ויזואלי: ${overallVisualScorePct}%). מרכז הכובד מאוזן, סימטריית חזית/מבט-על תקינה, ולא זוהו קרשים בולטים או חלקים מרחפים בצילומי המסך.`
-    : `בוצעה סריקת צילומי מסך מ-4 זוויות: המודל יושר אוטומטית למניעת חלקים מנותקים.`;
-
-  return {
-    parts,
-    groups,
-    visualReport: {
-      screenshots,
-      overallVisualScorePct,
-      visualFixesApplied,
-      visionCritiqueSummaryHe,
-      passedVisualCheck: !anyFloating && overallVisualScorePct >= 85,
-    },
+  const quadrantUrls: Record<'iso' | 'front' | 'side' | 'top', string> = {
+    iso: '',
+    front: '',
+    side: '',
+    top: '',
   };
-}
 
-/**
- * Multimodal AI Vision Self-Correction Loop (for Gemini Cloud Mode):
- * Sends the 4 rendered angle screenshots (Isometric, Front, Side, Top) directly to Gemini Vision
- * (`gemini-2.5-flash`) along with the current parts JSON, asking it to visually inspect the 4 images
- * for any hallucinations, protruding boards, or awkward proportions and return a corrected JSON if needed!
- */
-export async function inspectAndFixWithGeminiVision(
-  prompt: string,
-  currentParts: Part[],
-  currentGroups: PartGroup[],
-  screenshots: AngleScreenshot[],
-  apiKey: string
-): Promise<{
-  fixedParts: Part[];
-  fixedGroups: PartGroup[];
-  critiqueHe: string;
-  wasModified: boolean;
-}> {
-  const imageParts = screenshots.map((s) => ({
-    inlineData: {
-      mimeType: 'image/png',
-      data: s.dataUrl.replace(/^data:image\/png;base64,/, ''),
-    },
-  }));
+  // Pick up to 12 representative parts (largest per group + first/last) for readable ID callout pills
+  const labeledParts = visibleParts
+    .slice()
+    .sort(
+      (a, b) =>
+        b.dimensions.length * b.dimensions.width -
+        a.dimensions.length * a.dimensions.width
+    )
+    .slice(0, 12);
 
-  const visionPrompt = `You are a visual quality-assurance critic for a 3D Woodworking CAD system.
-The user asked for: "${prompt}".
-Attached are 4 rendered screenshots of the generated 3D model from:
-1. Isometric 45° view
-2. Front view
-3. Right Side view
-4. Top view
+  views.forEach((v, idx) => {
+    const cam = new THREE.OrthographicCamera(
+      -v.halfH * aspect,
+      v.halfH * aspect,
+      v.halfH,
+      -v.halfH,
+      1,
+      maxSpan * 8
+    );
+    cam.up.copy(v.up);
+    cam.position.copy(v.pos);
+    cam.lookAt(center);
+    cam.updateProjectionMatrix();
+    cam.updateMatrixWorld();
 
-Inspect the 4 screenshots carefully:
-- Verify the overall proportions, bilateral symmetry, stability on the floor, and realistic appearance for "${prompt}".
-- DO NOT modify individual part rotations, as they are already locked by the parametric engineering engine.
-- If the overall proportions (width, depth, or height scale) should be slightly adjusted to look better, specify scaleAdjustments (between 0.75 and 1.35, or 1.0 if already great).
+    renderer.render(scene, cam);
 
-Return ONLY valid JSON with shape:
-{
-  "looksGood": true,
-  "critiqueHe": "תיאור מפורט בעברית של מה שרואים ב-4 צילומי המסך (מבט איזומטרי, חזית, צד ועל) ואישור הסימטריה והמבנה ההנדסי",
-  "scaleWidth": 1.0,
-  "scaleDepth": 1.0,
-  "scaleHeight": 1.0
-}`;
+    // Build individual quadrant canvas with title bar + part ID tags
+    const qCanvas = document.createElement('canvas');
+    qCanvas.width = QUAD_W;
+    qCanvas.height = QUAD_H;
+    const qCtx = qCanvas.getContext('2d')!;
+    qCtx.drawImage(renderer.domElement, 0, 0);
 
-  let parsed: any;
-  try {
-    parsed = await callGeminiJsonWithFallback(apiKey, {
-      contents: [
-        {
-          role: 'user',
-          parts: [...imageParts, { text: visionPrompt }],
-        },
-      ],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        temperature: 0.15,
-      },
-    });
-  } catch {
-    return {
-      fixedParts: currentParts,
-      fixedGroups: currentGroups,
-      critiqueHe: 'בדיקת צילומי המסך המקומית (4 זוויות) עברה בהצלחה.',
-      wasModified: false,
-    };
-  }
+    // Draw Part ID callouts `[p#]` on Isometric and Side views
+    if (v.key === 'iso' || v.key === 'side') {
+      qCtx.font = 'bold 10px monospace';
+      qCtx.textAlign = 'center';
+      qCtx.textBaseline = 'middle';
+
+      for (const lp of labeledParts) {
+        const proj = new THREE.Vector3(...lp.position).project(cam);
+        const px = ((proj.x + 1) / 2) * QUAD_W;
+        const py = ((-proj.y + 1) / 2) * QUAD_H;
+        if (px < 24 || px > QUAD_W - 24 || py < 34 || py > QUAD_H - 18) continue;
+
+        const tag = lp.id;
+        const tw = qCtx.measureText(tag).width + 8;
+        qCtx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+        qCtx.fillRect(px - tw / 2, py - 8, tw, 16);
+        qCtx.fillStyle = '#f8fafc';
+        qCtx.fillText(tag, px, py);
+      }
+    }
+
+    // Header strip on quadrant
+    qCtx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    qCtx.fillRect(0, 0, QUAD_W, 24);
+    qCtx.fillStyle = '#f8fafc';
+    qCtx.font = 'bold 11px sans-serif';
+    qCtx.textAlign = 'left';
+    qCtx.textBaseline = 'middle';
+    qCtx.fillText(v.title, 10, 12);
+
+    // Border
+    qCtx.strokeStyle = '#cbd5e1';
+    qCtx.lineWidth = 1;
+    qCtx.strokeRect(0.5, 0.5, QUAD_W - 1, QUAD_H - 1);
+
+    quadrantUrls[v.key] = qCanvas.toDataURL('image/png');
+
+    const col = idx % 2;
+    const row = Math.floor(idx / 2);
+    ctx.drawImage(qCanvas, col * QUAD_W, row * QUAD_H);
+  });
+
+  // Draw Bottom Legend Bar mapping colors to Group names & part counts
+  const legendY = QUAD_H * 2;
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, legendY, TOTAL_W, LEGEND_H);
+
+  ctx.font = 'bold 12px sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+
+  let cursorX = 16;
+  groups.slice(0, 6).forEach((g, idx) => {
+    const c = g.color || DIAGNOSTIC_PALETTE[idx % DIAGNOSTIC_PALETTE.length];
+    const count = visibleParts.filter((p) => p.groupId === g.id).length;
+    ctx.fillStyle = c;
+    ctx.fillRect(cursorX, legendY + 14, 14, 14);
+    ctx.fillStyle = '#f8fafc';
+    const label = `${g.name} (${count})`;
+    ctx.fillText(label, cursorX + 20, legendY + 21);
+    cursorX += ctx.measureText(label).width + 44;
+  });
+
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '11px monospace';
+  ctx.fillText(
+    `Envelope: W=${Math.round(spanX)}mm × D=${Math.round(
+      spanZ
+    )}mm × H=${Math.round(spanY)}mm | Parts: ${
+      visibleParts.length
+    } | Red Boxes = Collisions (${illegalCollisions.length})`,
+    16,
+    legendY + 46
+  );
+
+  // Dispose temporary GPU resources
+  disposableGeoms.forEach((g) => g.dispose());
+  disposableMats.forEach((m) => m.dispose());
+
+  const compositeDataUrl = compositeCanvas.toDataURL('image/png');
+  const base64Png = compositeDataUrl.replace(/^data:image\/png;base64,/, '');
 
   return {
-    fixedParts: currentParts,
-    fixedGroups: currentGroups,
-    critiqueHe:
-      parsed.critiqueHe ||
-      'אושר ויזואלית מכל 4 הזוויות: הפרופורציות, הסימטריה והחיבורים נראים מעולה וללא הזיות.',
-    wasModified: false,
+    compositeDataUrl,
+    base64Png,
+    quadrantUrls,
   };
 }

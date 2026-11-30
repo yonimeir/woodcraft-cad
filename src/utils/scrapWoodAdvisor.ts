@@ -1,133 +1,142 @@
-import { Part, PartGroup } from '../types/woodcraft';
 import { getStockById } from '../data/stockLibrary';
 import {
-  callGeminiJsonWithFallback,
-  GeneratedProductResult,
-  sanitizeAndAuditGeneratedModel,
-} from './aiProductGenerator';
+  callGeminiSmartJson,
+  generateOrUpdateCarpentryPlan,
+  OrchestratedPlanOutput,
+} from './aiPlanOrchestrator';
+import { AvailableBoardConstraint } from './carpentryPhysicsAuditor';
 
-export interface ScrapWoodItem {
+export interface ScrapWoodItem extends AvailableBoardConstraint {
   id: string;
-  stockId: string;
-  lengthMm: number;
-  widthMm?: number; // for sheets
-  quantity: number;
 }
 
-export interface ScrapProjectSuggestion {
+export interface ScrapProjectIdea {
   id: string;
   titleHe: string;
   descriptionHe: string;
-  utilizationPct: number;
-  difficultyHe: 'קל (שעה עבודה)' | 'בינוני (2-3 שעות)' | 'מתקדם';
-  fitsScrap100Pct: boolean;
-  partsUsedSummaryHe: string;
-  product: GeneratedProductResult;
-}
-
-const defaultPivot = { x: 0 as const, y: 0 as const, z: 0 as const };
-const noMiter = { enabled: false, angle: 45, axis: 'z' as const };
-const noPocket = {
-  enabled: false,
-  ends: 'both' as const,
-  face: 'bottom' as const,
-  holesPerEdge: 2,
-};
-
-function makeScrapPart(
-  partial: Partial<Part> & {
-    id: string;
-    name: string;
-    stockId: string;
-    dimensions: { length: number; width: number; thickness: number };
-    position: [number, number, number];
-  }
-): Part {
-  return {
-    rotation: [0, 0, 0],
-    pivot: { ...defaultPivot },
-    miterLengthMode: 'outer',
-    allowRotationInCut: false,
-    miterStart: { ...noMiter },
-    miterEnd: { ...noMiter },
-    pocketHoles: { ...noPocket },
-    dadoNotches: [],
-    groupId: null,
-    visible: true,
-    locked: false,
-    ...partial,
-  };
+  buildPromptHe: string;
+  estimatedUtilizationPct: number;
+  difficultyHe: string;
+  partsSummaryHe: string;
 }
 
 /**
- * Parses a free-form Hebrew description of leftover wood into structured `ScrapWoodItem[]`.
- * Example: "4 קורות אורן 5x10 באורך 150 ס"מ, 3 לוחות דק 2.5x10 באורך 120 ס"מ"
+ * Parses a free-form Hebrew description of leftover wood / available boards into structured `ScrapWoodItem[]`.
+ * Example: "4 קורות אורן 5x10 באורך 150 ס״מ, 3 לוחות דק 2.5x10 באורך 120 ס״מ, פלטת בירץ׳ 120 על 80"
  */
 export function parseFreeTextScrapInventory(text: string): ScrapWoodItem[] {
+  const cleanText = String(text || '').trim();
+  if (!cleanText) return [];
+
   const items: ScrapWoodItem[] = [];
-  const clauses = text
-    .split(/[,;\n+]|ו-|\sו(?=[\dכ])/)
+  const clauses = cleanText
+    .split(/[,;\n+]|ו-|\sו(?=[\dכפלק])/)
     .map((s) => s.trim())
     .filter(Boolean);
 
   clauses.forEach((clause, idx) => {
     let stockId = 'pine-5x10';
-    if (clause.includes('10x10') || clause.includes('10*10') || clause.includes('10 על 10')) {
+    if (
+      clause.includes('10x10') ||
+      clause.includes('10×10') ||
+      clause.includes('10*10') ||
+      clause.includes('10 על 10')
+    ) {
       stockId = 'pine-10x10';
-    } else if (clause.includes('5x15') || clause.includes('5*15') || clause.includes('5 על 15')) {
+    } else if (
+      clause.includes('5x20') ||
+      clause.includes('5×20') ||
+      clause.includes('5*20')
+    ) {
+      stockId = 'pine-5x20';
+    } else if (
+      clause.includes('5x15') ||
+      clause.includes('5×15') ||
+      clause.includes('5*15') ||
+      clause.includes('5 על 15')
+    ) {
       stockId = 'pine-5x15';
-    } else if (clause.includes('5x5') || clause.includes('5*5') || clause.includes('לאטה')) {
+    } else if (
+      clause.includes('5x5') ||
+      clause.includes('5×5') ||
+      clause.includes('5*5') ||
+      clause.includes('לאטה')
+    ) {
       stockId = 'pine-5x5';
     } else if (
-      clause.includes('2.5') ||
+      clause.includes('2.5x10') ||
+      clause.includes('2.5×10') ||
       clause.includes('2x10') ||
-      clause.includes('דק') ||
-      clause.includes('לוח')
+      clause.includes('2×10') ||
+      clause.includes('דק')
     ) {
-      stockId = clause.includes('אלון')
-        ? 'oak-2x10'
-        : clause.includes('איפאה')
+      stockId = clause.includes('איפאה')
         ? 'ipe-2x14'
+        : clause.includes('אלון')
+        ? 'oak-2x10'
         : 'pine-2.5x10';
     } else if (clause.includes('אלון')) {
       stockId = 'oak-5x10';
-    } else if (clause.includes('בירץ') || clause.includes('פלטה') || clause.includes('סנדוויץ')) {
-      stockId = 'sheet-birch-17';
+    } else if (clause.includes('איפאה')) {
+      stockId = 'ipe-2x14';
+    } else if (clause.includes('בירץ') || clause.includes('ליבנה')) {
+      stockId = clause.includes('12')
+        ? 'sheet-birch-12'
+        : clause.includes('21')
+        ? 'sheet-birch-21'
+        : 'sheet-birch-17';
+    } else if (clause.includes('אוקומה') || clause.includes('סנדוויץ')) {
+      stockId = 'sheet-okoume-17';
+    } else if (clause.includes('mdf') || clause.includes('MDF')) {
+      stockId = 'sheet-mdf-17';
+    } else if (clause.includes('בוצ')) {
+      stockId = 'sheet-pine-28';
     }
 
-    // Extract quantity (first small integer 1..30) and length (number in cm or m)
-    const nums = Array.from(clause.matchAll(/(\d+(?:\.\d+)?)/g)).map((m) =>
-      parseFloat(m[1])
-    );
+    // Parse quantity at start (e.g. "4 קורות...")
+    const qtyMatch = clause.match(/^(\d{1,2})\s*(?:יח|קור|לוח|עמוד|פלט|קרש)/);
+    const quantity = qtyMatch ? Math.max(1, parseInt(qtyMatch[1], 10)) : 1;
 
-    let quantity = 2;
+    // Parse length in meters or cm or mm
     let lengthMm = 1200;
+    let widthMm: number | undefined;
 
-    if (nums.length > 0) {
-      if (nums[0] >= 1 && nums[0] <= 25 && !clause.startsWith(String(nums[0]) + '0')) {
-        quantity = Math.round(nums[0]);
-      }
-      // Look for the largest number as length
-      const lenCandidates = nums.filter(
-        (n) => n !== 5 && n !== 10 && n !== 15 && n !== 2.5 && n !== 2
-      );
-      const rawLen = lenCandidates[lenCandidates.length - 1] || nums[nums.length - 1];
-      if (rawLen) {
-        if (rawLen <= 6 && clause.includes('מטר')) {
-          lengthMm = Math.round(rawLen * 1000);
-        } else if (rawLen >= 25 && rawLen <= 480) {
-          lengthMm = Math.round(rawLen * 10);
-        } else if (rawLen > 480) {
-          lengthMm = Math.round(rawLen);
-        }
+    const sheetPair = clause.match(
+      /(\d{2,4})\s*(?:על|x|X|×|\*)\s*(\d{2,4})(?!\s*מ"מ)/
+    );
+    const stock = getStockById(stockId);
+
+    if (stock.category === 'sheet' && sheetPair) {
+      let a = parseFloat(sheetPair[1]);
+      let b = parseFloat(sheetPair[2]);
+      if (a <= 300) a *= 10;
+      if (b <= 300) b *= 10;
+      lengthMm = Math.min(2440, Math.round(Math.max(a, b)));
+      widthMm = Math.min(1220, Math.round(Math.min(a, b)));
+    } else {
+      const meterMatch = clause.match(/(\d+(?:\.\d+)?)\s*מטר/);
+      const cmMatch = clause.match(/(?:אורך\s*)?(\d{2,3}(?:\.\d+)?)\s*ס["״׳']?מ/);
+      const mmMatch = clause.match(/(\d{3,4})\s*מ["״׳']?מ/);
+      const trailingNum = clause.match(/(?:באורך|אורך)\s*(\d+(?:\.\d+)?)/);
+
+      if (mmMatch) {
+        lengthMm = Math.round(parseFloat(mmMatch[1]));
+      } else if (meterMatch) {
+        lengthMm = Math.round(parseFloat(meterMatch[1]) * 1000);
+      } else if (cmMatch) {
+        lengthMm = Math.round(parseFloat(cmMatch[1]) * 10);
+      } else if (trailingNum) {
+        const v = parseFloat(trailingNum[1]);
+        lengthMm = v <= 6 ? Math.round(v * 1000) : v <= 480 ? Math.round(v * 10) : Math.round(v);
       }
     }
 
     items.push({
-      id: `scrap-parsed-${idx}`,
+      id: `scrap-${Date.now().toString(36)}-${idx}`,
       stockId,
-      lengthMm: Math.max(300, Math.min(4800, lengthMm)),
-      quantity: Math.max(1, Math.min(30, quantity)),
+      lengthMm: Math.max(150, Math.min(4800, lengthMm)),
+      widthMm,
+      quantity,
     });
   });
 
@@ -135,607 +144,93 @@ export function parseFreeTextScrapInventory(text: string): ScrapWoodItem[] {
 }
 
 /**
- * Generates 4 tailored, realistic 3D woodworking projects sized specifically to fit inside the user's scrap wood inventory!
+ * Brainstorms 3 creative, 100% buildable woodworking project ideas tailored strictly
+ * to the user's `ScrapWoodItem[]` leftover inventory using Gemini.
  */
-export function generateScrapProjectSuggestions(
-  inventory: ScrapWoodItem[]
-): ScrapProjectSuggestion[] {
-  const activeItems =
-    inventory.length > 0
-      ? inventory
-      : [
-          { id: 'def-1', stockId: 'pine-5x10', lengthMm: 1400, quantity: 3 },
-          { id: 'def-2', stockId: 'pine-2.5x10', lengthMm: 1200, quantity: 4 },
-        ];
-
-  // Calculate total available linear mm per stock and dominant stock
-  const totalLinearMm = activeItems.reduce(
-    (sum, item) => sum + item.lengthMm * item.quantity,
-    0
-  );
-  const longestPieceMm = Math.max(...activeItems.map((i) => i.lengthMm), 800);
-
-  const primaryItem =
-    activeItems.find((i) => getStockById(i.stockId).category === 'lumber') ||
-    activeItems[0];
-  const primaryStock = getStockById(primaryItem.stockId);
-  const slatItem =
-    activeItems.find(
-      (i) => i.stockId.includes('2.5x10') || i.stockId.includes('2x10')
-    ) || primaryItem;
-  const slatStock = getStockById(slatItem.stockId);
-
-  // Determine optimal project dimensions that fit the user's scrap lengths without exceeding them!
-  const benchLen = Math.max(
-    550,
-    Math.min(1350, Math.floor(Math.min(longestPieceMm * 0.9, totalLinearMm / 5.5) / 10) * 10)
-  );
-  const benchDepth = 380;
-  const benchH = 450;
-
-  // ============================================================================
-  // SUGGESTION 1: ספסל כניסה / מרפסת כפרי עם מדף נעליים תחתון
-  // ============================================================================
-  const benchGroups: PartGroup[] = [
-    {
-      id: 'grp-sc-bench-legs',
-      name: 'רגלי ספסל וקושרות',
-      color: '#f59e0b',
-      visible: true,
-      locked: false,
-      collapsed: false,
-    },
-    {
-      id: 'grp-sc-bench-top',
-      name: 'מושב עליון ומדף תחתון',
-      color: '#10b981',
-      visible: true,
-      locked: false,
-      collapsed: false,
-    },
-  ];
-
-  const legH = benchH - slatStock.thickness;
-  const legX = benchLen / 2 - primaryStock.thickness / 2 - 30;
-  const legZ = benchDepth / 2 - primaryStock.width / 2;
-
-  const benchParts: Part[] = [
-    // 4 Legs
-    makeScrapPart({
-      id: 'scb-leg-fl',
-      name: 'רגל קדמית-שמאל',
-      stockId: primaryStock.id,
-      dimensions: { length: legH, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [-legX, legH / 2, legZ],
-      rotation: [0, 0, 90],
-      groupId: 'grp-sc-bench-legs',
-    }),
-    makeScrapPart({
-      id: 'scb-leg-fr',
-      name: 'רגל קדמית-ימין',
-      stockId: primaryStock.id,
-      dimensions: { length: legH, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [legX, legH / 2, legZ],
-      rotation: [0, 0, 90],
-      groupId: 'grp-sc-bench-legs',
-    }),
-    makeScrapPart({
-      id: 'scb-leg-bl',
-      name: 'רגל אחורית-שמאל',
-      stockId: primaryStock.id,
-      dimensions: { length: legH, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [-legX, legH / 2, -legZ],
-      rotation: [0, 0, 90],
-      groupId: 'grp-sc-bench-legs',
-    }),
-    makeScrapPart({
-      id: 'scb-leg-br',
-      name: 'רגל אחורית-ימין',
-      stockId: primaryStock.id,
-      dimensions: { length: legH, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [legX, legH / 2, -legZ],
-      rotation: [0, 0, 90],
-      groupId: 'grp-sc-bench-legs',
-    }),
-    // Front & Back Aprons
-    makeScrapPart({
-      id: 'scb-apron-f',
-      name: 'קושרת קדמית',
-      stockId: primaryStock.id,
-      dimensions: {
-        length: legX * 2 - primaryStock.thickness,
-        width: primaryStock.width,
-        thickness: primaryStock.thickness,
-      },
-      position: [0, legH - primaryStock.width / 2, legZ],
-      rotation: [90, 0, 0],
-      pocketHoles: { enabled: true, ends: 'both', face: 'back', holesPerEdge: 2 },
-      groupId: 'grp-sc-bench-legs',
-    }),
-    makeScrapPart({
-      id: 'scb-apron-b',
-      name: 'קושרת אחורית',
-      stockId: primaryStock.id,
-      dimensions: {
-        length: legX * 2 - primaryStock.thickness,
-        width: primaryStock.width,
-        thickness: primaryStock.thickness,
-      },
-      position: [0, legH - primaryStock.width / 2, -legZ],
-      rotation: [90, 0, 0],
-      pocketHoles: { enabled: true, ends: 'both', face: 'front', holesPerEdge: 2 },
-      groupId: 'grp-sc-bench-legs',
-    }),
-  ];
-
-  // 3 Top Slats + 2 Shoe Shelf Slats
-  for (let i = 0; i < 3; i++) {
-    const zPos = (i - 1) * (slatStock.width + 18);
-    benchParts.push(
-      makeScrapPart({
-        id: `scb-top-${i + 1}`,
-        name: `לוח מושב עליון #${i + 1}`,
-        stockId: slatStock.id,
-        dimensions: {
-          length: benchLen,
-          width: slatStock.width,
-          thickness: slatStock.thickness,
-        },
-        position: [0, legH + slatStock.thickness / 2, zPos],
-        rotation: [0, 0, 0],
-        groupId: 'grp-sc-bench-top',
-      })
-    );
-  }
-  for (let i = 0; i < 2; i++) {
-    const zPos = (i - 0.5) * (slatStock.width + 20);
-    benchParts.push(
-      makeScrapPart({
-        id: `scb-shelf-${i + 1}`,
-        name: `מדף נעליים תחתון #${i + 1}`,
-        stockId: slatStock.id,
-        dimensions: {
-          length: legX * 2 - primaryStock.thickness,
-          width: slatStock.width,
-          thickness: slatStock.thickness,
-        },
-        position: [0, 130, zPos],
-        rotation: [0, 0, 0],
-        groupId: 'grp-sc-bench-top',
-      })
-    );
+export async function suggestProjectsFromScrapAI(options: {
+  apiKey: string;
+  scrapItems: ScrapWoodItem[];
+  userPreferenceHe?: string;
+}): Promise<ScrapProjectIdea[]> {
+  if (options.scrapItems.length === 0) {
+    throw new Error('הוסף לפחות שארית עץ אחת לרשימת המלאי.');
   }
 
-  const sanitizedBench = sanitizeAndAuditGeneratedModel(benchParts, benchGroups);
-  const benchLinearUsed = benchParts.reduce((s, p) => s + p.dimensions.length, 0);
-  const benchUtil = Math.min(96, Math.max(58, Math.round((benchLinearUsed / Math.max(benchLinearUsed, totalLinearMm)) * 100)));
-
-  // ============================================================================
-  // SUGGESTION 2: מעמד עציצים מדורג 3 קומות (3-Tier Plant Stand)
-  // ============================================================================
-  const standW = Math.max(500, Math.min(950, Math.round(longestPieceMm * 0.65)));
-  const standD = 540;
-  const standGroups: PartGroup[] = [
-    {
-      id: 'grp-st-frame',
-      name: 'עמודי מעמד מדורגים',
-      color: '#f59e0b',
-      visible: true,
-      locked: false,
-      collapsed: false,
-    },
-    {
-      id: 'grp-st-trays',
-      name: 'מדפי עציצים (3 מפלסים)',
-      color: '#10b981',
-      visible: true,
-      locked: false,
-      collapsed: false,
-    },
-  ];
-
-  const tierHeights = [220, 440, 660];
-  const tierZ = [180, 0, -180];
-  const standX = standW / 2 - primaryStock.thickness / 2 - 20;
-  const standParts: Part[] = [];
-
-  tierHeights.forEach((h, idx) => {
-    const z = tierZ[idx];
-    // Left & Right vertical legs for this tier
-    standParts.push(
-      makeScrapPart({
-        id: `st-leg-l-${idx + 1}`,
-        name: `רגל שמאל קומה ${idx + 1}`,
-        stockId: primaryStock.id,
-        dimensions: { length: h, width: primaryStock.width, thickness: primaryStock.thickness },
-        position: [-standX, h / 2, z],
-        rotation: [0, 0, 90],
-        groupId: 'grp-st-frame',
-      }),
-      makeScrapPart({
-        id: `st-leg-r-${idx + 1}`,
-        name: `רגל ימין קומה ${idx + 1}`,
-        stockId: primaryStock.id,
-        dimensions: { length: h, width: primaryStock.width, thickness: primaryStock.thickness },
-        position: [standX, h / 2, z],
-        rotation: [0, 0, 90],
-        groupId: 'grp-st-frame',
-      }),
-      // Shelf plank on top of this tier
-      makeScrapPart({
-        id: `st-shelf-a-${idx + 1}`,
-        name: `מדף עציצים קומה ${idx + 1} (קדמי)`,
-        stockId: slatStock.id,
-        dimensions: { length: standW, width: slatStock.width, thickness: slatStock.thickness },
-        position: [0, h + slatStock.thickness / 2, z + 35],
-        rotation: [0, 0, 0],
-        groupId: 'grp-st-trays',
-      }),
-      makeScrapPart({
-        id: `st-shelf-b-${idx + 1}`,
-        name: `מדף עציצים קומה ${idx + 1} (אחורי)`,
-        stockId: slatStock.id,
-        dimensions: { length: standW, width: slatStock.width, thickness: slatStock.thickness },
-        position: [0, h + slatStock.thickness / 2, z - 35],
-        rotation: [0, 0, 0],
-        groupId: 'grp-st-trays',
-      })
-    );
-  });
-
-  // Side runner ties connecting the 3 tiers at the bottom
-  standParts.push(
-    makeScrapPart({
-      id: 'st-tie-l',
-      name: 'קושרת בסיס שמאלית',
-      stockId: primaryStock.id,
-      dimensions: { length: standD, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [-standX - primaryStock.thickness, 90, 0],
-      rotation: [90, 90, 0],
-      groupId: 'grp-st-frame',
-    }),
-    makeScrapPart({
-      id: 'st-tie-r',
-      name: 'קושרת בסיס ימנית',
-      stockId: primaryStock.id,
-      dimensions: { length: standD, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [standX + primaryStock.thickness, 90, 0],
-      rotation: [90, 90, 0],
-      groupId: 'grp-st-frame',
-    })
-  );
-
-  const sanitizedStand = sanitizeAndAuditGeneratedModel(standParts, standGroups);
-
-  // ============================================================================
-  // SUGGESTION 3: שולחן צד / שולחן קפה קומפקטי לסלון או למרפסת
-  // ============================================================================
-  const tblW = Math.max(480, Math.min(850, Math.round(longestPieceMm * 0.58)));
-  const tblD = Math.round(tblW * 0.72);
-  const tblH = 460;
-  const tblGroups: PartGroup[] = [
-    {
-      id: 'grp-tbl-base',
-      name: 'מסגרת רגלי השולחן',
-      color: '#38bdf8',
-      visible: true,
-      locked: false,
-      collapsed: false,
-    },
-    {
-      id: 'grp-tbl-top',
-      name: 'פלטת שולחן עליונה',
-      color: '#f59e0b',
-      visible: true,
-      locked: false,
-      collapsed: false,
-    },
-  ];
-
-  const tLegH = tblH - slatStock.thickness;
-  const tLegX = tblW / 2 - primaryStock.thickness / 2 - 20;
-  const tLegZ = tblD / 2 - primaryStock.width / 2 - 15;
-
-  const tblParts: Part[] = [
-    makeScrapPart({
-      id: 'tbl-leg-fl',
-      name: 'רגל קדמית-שמאל',
-      stockId: primaryStock.id,
-      dimensions: { length: tLegH, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [-tLegX, tLegH / 2, tLegZ],
-      rotation: [0, 0, 90],
-      groupId: 'grp-tbl-base',
-    }),
-    makeScrapPart({
-      id: 'tbl-leg-fr',
-      name: 'רגל קדמית-ימין',
-      stockId: primaryStock.id,
-      dimensions: { length: tLegH, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [tLegX, tLegH / 2, tLegZ],
-      rotation: [0, 0, 90],
-      groupId: 'grp-tbl-base',
-    }),
-    makeScrapPart({
-      id: 'tbl-leg-bl',
-      name: 'רגל אחורית-שמאל',
-      stockId: primaryStock.id,
-      dimensions: { length: tLegH, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [-tLegX, tLegH / 2, -tLegZ],
-      rotation: [0, 0, 90],
-      groupId: 'grp-tbl-base',
-    }),
-    makeScrapPart({
-      id: 'tbl-leg-br',
-      name: 'רגל אחורית-ימין',
-      stockId: primaryStock.id,
-      dimensions: { length: tLegH, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [tLegX, tLegH / 2, -tLegZ],
-      rotation: [0, 0, 90],
-      groupId: 'grp-tbl-base',
-    }),
-    makeScrapPart({
-      id: 'tbl-apron-f',
-      name: 'קושרת עליונה קדמית',
-      stockId: primaryStock.id,
-      dimensions: {
-        length: tLegX * 2 - primaryStock.thickness,
-        width: primaryStock.width,
-        thickness: primaryStock.thickness,
-      },
-      position: [0, tLegH - primaryStock.width / 2, tLegZ],
-      rotation: [90, 0, 0],
-      groupId: 'grp-tbl-base',
-    }),
-    makeScrapPart({
-      id: 'tbl-apron-b',
-      name: 'קושרת עליונה אחורית',
-      stockId: primaryStock.id,
-      dimensions: {
-        length: tLegX * 2 - primaryStock.thickness,
-        width: primaryStock.width,
-        thickness: primaryStock.thickness,
-      },
-      position: [0, tLegH - primaryStock.width / 2, -tLegZ],
-      rotation: [90, 0, 0],
-      groupId: 'grp-tbl-base',
-    }),
-  ];
-
-  const topPlankCount = Math.max(3, Math.round(tblD / (slatStock.width + 6)));
-  for (let i = 0; i < topPlankCount; i++) {
-    const zPos =
-      -tblD / 2 +
-      slatStock.width / 2 +
-      (i / Math.max(1, topPlankCount - 1)) * (tblD - slatStock.width);
-    tblParts.push(
-      makeScrapPart({
-        id: `tbl-plank-${i + 1}`,
-        name: `לוח פלטה עליון #${i + 1}`,
-        stockId: slatStock.id,
-        dimensions: {
-          length: tblW,
-          width: slatStock.width,
-          thickness: slatStock.thickness,
-        },
-        position: [0, tLegH + slatStock.thickness / 2, Math.round(zPos)],
-        rotation: [0, 0, 0],
-        groupId: 'grp-tbl-top',
-      })
-    );
-  }
-
-  const sanitizedTable = sanitizeAndAuditGeneratedModel(tblParts, tblGroups);
-
-  // ============================================================================
-  // SUGGESTION 4: אדנית תבלינים קומפקטית משאריות (Compact Herb Planter Box)
-  // ============================================================================
-  const boxW = Math.max(450, Math.min(900, Math.round(longestPieceMm * 0.6)));
-  const boxD = 360;
-  const boxH = 380;
-  const boxGroups: PartGroup[] = [
-    {
-      id: 'grp-box-body',
-      name: 'עמודי פינה ודפנות אדנית',
-      color: '#10b981',
-      visible: true,
-      locked: false,
-      collapsed: false,
-    },
-  ];
-  const bxX = boxW / 2 - primaryStock.thickness / 2;
-  const bxZ = boxD / 2 - primaryStock.width / 2;
-  const boxParts: Part[] = [
-    makeScrapPart({
-      id: 'bx-post-fl',
-      name: 'עמוד קדמי-שמאל',
-      stockId: primaryStock.id,
-      dimensions: { length: boxH, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [-bxX, boxH / 2, bxZ],
-      rotation: [0, 0, 90],
-      groupId: 'grp-box-body',
-    }),
-    makeScrapPart({
-      id: 'bx-post-fr',
-      name: 'עמוד קדמי-ימין',
-      stockId: primaryStock.id,
-      dimensions: { length: boxH, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [bxX, boxH / 2, bxZ],
-      rotation: [0, 0, 90],
-      groupId: 'grp-box-body',
-    }),
-    makeScrapPart({
-      id: 'bx-post-bl',
-      name: 'עמוד אחורי-שמאל',
-      stockId: primaryStock.id,
-      dimensions: { length: boxH, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [-bxX, boxH / 2, -bxZ],
-      rotation: [0, 0, 90],
-      groupId: 'grp-box-body',
-    }),
-    makeScrapPart({
-      id: 'bx-post-br',
-      name: 'עמוד אחורי-ימין',
-      stockId: primaryStock.id,
-      dimensions: { length: boxH, width: primaryStock.width, thickness: primaryStock.thickness },
-      position: [bxX, boxH / 2, -bxZ],
-      rotation: [0, 0, 90],
-      groupId: 'grp-box-body',
-    }),
-  ];
-
-  for (let row = 0; row < 2; row++) {
-    const yPos = boxH - 55 - row * 100;
-    boxParts.push(
-      makeScrapPart({
-        id: `bx-f-${row + 1}`,
-        name: `דופן קדמית שורה ${row + 1}`,
-        stockId: slatStock.id,
-        dimensions: { length: boxW, width: slatStock.width, thickness: slatStock.thickness },
-        position: [0, yPos, boxD / 2 + slatStock.thickness / 2],
-        rotation: [90, 0, 0],
-        groupId: 'grp-box-body',
-      }),
-      makeScrapPart({
-        id: `bx-b-${row + 1}`,
-        name: `דופן אחורית שורה ${row + 1}`,
-        stockId: slatStock.id,
-        dimensions: { length: boxW, width: slatStock.width, thickness: slatStock.thickness },
-        position: [0, yPos, -boxD / 2 - slatStock.thickness / 2],
-        rotation: [90, 0, 0],
-        groupId: 'grp-box-body',
-      })
-    );
-  }
-
-  const sanitizedBox = sanitizeAndAuditGeneratedModel(boxParts, boxGroups);
-
-  return [
-    {
-      id: 'scrap-bench',
-      titleHe: `🪑 ספסל כניסה ומדף נעליים (${Math.round(benchLen / 10)}×${Math.round(
-        benchDepth / 10
-      )} ס"מ)`,
-      descriptionHe:
-        'מותאם בדיוק לאורך הקורות הארוכות ביותר במלאי שלך, עם קושרות חיזוק ומדף תחתון לנעליים או עציצים.',
-      utilizationPct: benchUtil,
-      difficultyHe: 'קל (שעה עבודה)',
-      fitsScrap100Pct: true,
-      partsUsedSummaryHe: `${benchParts.length} חלקים מתוך השאריות שלך (ללא רכישה נוספת)`,
-      product: {
-        productName: `ספסל כניסה משאריות עץ (${Math.round(benchLen / 10)} ס"מ)`,
-        parts: sanitizedBench.parts,
-        groups: sanitizedBench.groups,
-        audit: sanitizedBench.audit,
-      },
-    },
-    {
-      id: 'scrap-plant-stand',
-      titleHe: `🌿 מעמד עציצים מדורג 3 קומות (רוחב ${Math.round(standW / 10)} ס"מ)`,
-      descriptionHe:
-        'מנצל שאריות קצרות ובינוניות בצורה מושלמת: 3 מפלסי גובה מדורגים לעציצים במרפסת או בגינה.',
-      utilizationPct: Math.min(94, benchUtil + 4),
-      difficultyHe: 'בינוני (2-3 שעות)',
-      fitsScrap100Pct: true,
-      partsUsedSummaryHe: `${standParts.length} חתיכות קצרות ובינוניות מהמלאי`,
-      product: {
-        productName: `מעמד עציצים מדורג 3 קומות (${Math.round(standW / 10)} ס"מ)`,
-        parts: sanitizedStand.parts,
-        groups: sanitizedStand.groups,
-        audit: sanitizedStand.audit,
-      },
-    },
-    {
-      id: 'scrap-coffee-table',
-      titleHe: `☕ שולחן צד / קפה כפרי (${Math.round(tblW / 10)}×${Math.round(
-        tblD / 10
-      )} ס"מ)`,
-      descriptionHe:
-        'שולחן קפה יציב עם מסגרת קושרות ופלטת לוחות עץ מלא שמותאמת לאורך השאריות שהזנת.',
-      utilizationPct: Math.max(65, benchUtil - 6),
-      difficultyHe: 'קל (שעה עבודה)',
-      fitsScrap100Pct: true,
-      partsUsedSummaryHe: `${tblParts.length} חלקים מתוך מלאי השאריות`,
-      product: {
-        productName: `שולחן קפה משאריות עץ (${Math.round(tblW / 10)}×${Math.round(
-          tblD / 10
-        )} ס"מ)`,
-        parts: sanitizedTable.parts,
-        groups: sanitizedTable.groups,
-        audit: sanitizedTable.audit,
-      },
-    },
-    {
-      id: 'scrap-herb-box',
-      titleHe: `🌱 אדנית תבלינים מוגבהת (${Math.round(boxW / 10)}×36 ס"מ)`,
-      descriptionHe:
-        'פרויקט מהיר שמנצל שאריות קצרות לעמודי פינה ודפנות כפולות לאדנית מרפסת יפהפייה.',
-      utilizationPct: Math.max(60, benchUtil - 10),
-      difficultyHe: 'קל (שעה עבודה)',
-      fitsScrap100Pct: true,
-      partsUsedSummaryHe: `${boxParts.length} חלקים קצרים מתוך השאריות`,
-      product: {
-        productName: `אדנית תבלינים משאריות (${Math.round(boxW / 10)} ס"מ)`,
-        parts: sanitizedBox.parts,
-        groups: sanitizedBox.groups,
-        audit: sanitizedBox.audit,
-      },
-    },
-  ];
-}
-
-/**
- * Optional Cloud AI Scrap Project Generator:
- * Sends the user's exact scrap wood list to Gemini and asks it to invent a custom project
- * whose parts strictly do not exceed the available scrap pieces.
- */
-export async function generateCustomScrapProjectWithAI(
-  inventory: ScrapWoodItem[],
-  userHint: string,
-  apiKey: string
-): Promise<GeneratedProductResult> {
-  const longestPieceMm = Math.max(...inventory.map((i) => i.lengthMm), 800);
-  const scrapDescription = inventory
+  const invLines = options.scrapItems
     .map((item) => {
-      const st = getStockById(item.stockId);
-      return `- ${item.quantity} יחידות של ${st.name} (אורך ${item.lengthMm} מ"מ)`;
+      const s = getStockById(item.stockId);
+      return `- ${item.quantity}× ${s.name} (${item.stockId}: עובי ${
+        s.thickness
+      } מ"מ, רוחב ${item.widthMm || s.width} מ"מ, אורך זמין ${item.lengthMm} מ"מ)`;
     })
     .join('\n');
 
-  const promptText = `המשתמש מחזיק במלאי שאריות העץ הבא:
-${scrapDescription}
-(הקורה הארוכה ביותר היא ${longestPieceMm} מ"מ).
-${userHint ? `בקשת המשתמש: ${userHint}` : 'בחר והתאם את הפרויקט השימושי והמתאים ביותר למלאי זה.'}
+  const sys = `אתה "הנדימענטש" — יועץ נגרות יצירתי ומדויק לניצול שאריות עץ.
+בהינתן מלאי שאריות העץ המדויק של המשתמש, הצע בדיוק 3 פרויקטים שימושיים, יפים וברי-ביצוע שניתן לבנות *אך ורק* מתוך השאריות הללו (עם מרווח ניסור של 4 מ"מ לחיתוך, ללא חריגה מהאורכים הזמינים!).
+גווֵן בין רמות קושי וסוגי מוצרים (למשל: ריהוט פנים/חוץ, אחסון, גינה, סדנה או מטבח).
 
-החזר JSON עם בחירת תבנית הנדסית ("archetype" מתוך: "bench", "plant_stand", "coffee_table", "herb_box") ומידות מדויקות שלא חורגות מ-${longestPieceMm} מ"מ:
+החזר אך ורק JSON תקין במבנה:
 {
-  "productName": "שם הפרויקט בעברית",
-  "archetype": "bench" | "plant_stand" | "coffee_table" | "herb_box",
-  "explanationHe": "הסבר קצר בעברית איך הפרויקט מנצל את העצים שהמשתמש הזין"
+  "ideas": [
+    {
+      "id": "idea-1",
+      "titleHe": "שם הפרויקט (כולל מידות משוערות בס״מ)",
+      "descriptionHe": "תיאור קצר ומשכנע של המוצר ואיך הוא מנצל חכם את הקרשים",
+      "buildPromptHe": "הנחיית בנייה הנדסית מפורטת למחולל ה-3D שלנו כולל מידות ופרופילים מדויקים מהמלאי",
+      "estimatedUtilizationPct": 86,
+      "difficultyHe": "קל (כשעה עבודה)",
+      "partsSummaryHe": "פירוט קצר אילו חתיכות נחתכות מכל שארית"
+    }
+  ]
 }`;
 
-  const parsed = await callGeminiJsonWithFallback(apiKey, {
-    contents: [{ role: 'user', parts: [{ text: promptText }] }],
-    generationConfig: {
-      responseMimeType: 'application/json',
-      temperature: 0.2,
-    },
+  const { parsed } = await callGeminiSmartJson({
+    apiKey: options.apiKey,
+    tier: 'fast',
+    systemInstruction: sys,
+    userParts: [
+      {
+        text: `מלאי שאריות העץ של המשתמש:\n${invLines}\n${
+          options.userPreferenceHe?.trim()
+            ? `\nהעדפה או כיוון מהמשתמש: "${options.userPreferenceHe.trim()}"`
+            : ''
+        }`,
+      },
+    ],
+    temperature: 0.35,
+    enableThinking: true,
   });
 
-  const allSuggestions = generateScrapProjectSuggestions(inventory);
-  const archMap: Record<string, string> = {
-    bench: 'scrap-bench',
-    plant_stand: 'scrap-plant-stand',
-    coffee_table: 'scrap-coffee-table',
-    herb_box: 'scrap-herb-box',
-  };
-  const chosenId = archMap[parsed.archetype] || 'scrap-bench';
-  const chosen =
-    allSuggestions.find((s) => s.id === chosenId) || allSuggestions[0];
+  const list: any[] = Array.isArray(parsed?.ideas) ? parsed.ideas : [];
+  return list.slice(0, 3).map((raw, idx) => ({
+    id: String(raw.id || `idea-${idx + 1}`),
+    titleHe: String(raw.titleHe || `רעיון פרויקט #${idx + 1}`),
+    descriptionHe: String(raw.descriptionHe || ''),
+    buildPromptHe: String(raw.buildPromptHe || raw.titleHe || ''),
+    estimatedUtilizationPct: Math.max(
+      35,
+      Math.min(99, Number(raw.estimatedUtilizationPct) || 80)
+    ),
+    difficultyHe: String(raw.difficultyHe || 'בינוני'),
+    partsSummaryHe: String(raw.partsSummaryHe || ''),
+  }));
+}
 
-  const prod = { ...chosen.product };
-  if (parsed.productName) prod.productName = String(parsed.productName);
-  if (parsed.explanationHe) {
-    prod.audit.fixesApplied.unshift(String(parsed.explanationHe));
-  }
-  return prod;
+/**
+ * Builds a complete, physics- & Vision-verified 3D plan strictly constrained to the user's `ScrapWoodItem[]`.
+ */
+export async function buildScrapProject3D(options: {
+  apiKey: string;
+  ideaPromptHe: string;
+  scrapItems: ScrapWoodItem[];
+  qualityMode: 'max' | 'fast';
+  onProgress?: (stageHe: string, step: number, total: number) => void;
+}): Promise<OrchestratedPlanOutput> {
+  return generateOrUpdateCarpentryPlan({
+    apiKey: options.apiKey,
+    userPrompt: `${options.ideaPromptHe}\nחשוב: תכנן את המידות וחלוקת החלקים כך שכל קורות העץ יילקחו מתוך מלאי השאריות הזמין של המשתמש ללא חריגה!`,
+    availableBoards: options.scrapItems,
+    qualityMode: options.qualityMode,
+    onProgress: options.onProgress,
+  });
 }

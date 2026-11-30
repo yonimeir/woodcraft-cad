@@ -24,6 +24,10 @@ export const RightSidebar: React.FC = () => {
   >('lumber');
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
+  const [customLength, setCustomLength] = useState<number>(800);
+  const [customWidth, setCustomWidth] = useState<number>(95);
+  const [customThickness, setCustomThickness] = useState<number>(45);
+  const [customStockId, setCustomStockId] = useState<string>('pine-5x10');
 
   const parts = useProjectStore((s) => s.parts);
   const groups = useProjectStore((s) => s.groups);
@@ -31,6 +35,7 @@ export const RightSidebar: React.FC = () => {
   const selectPart = useProjectStore((s) => s.selectPart);
   const selectGroup = useProjectStore((s) => s.selectGroup);
   const addPartFromStock = useProjectStore((s) => s.addPartFromStock);
+  const addCustomPart = useProjectStore((s) => s.addCustomPart);
   const updatePart = useProjectStore((s) => s.updatePart);
   const createGroupFromSelected = useProjectStore(
     (s) => s.createGroupFromSelected
@@ -102,6 +107,77 @@ export const RightSidebar: React.FC = () => {
       {/* TAB 1: SHAPE-BASED WOOD STOCK DRAWER (Like Tinkercad Basic Shapes!) */}
       {activeTab === 'stock' && (
         <div className="flex-1 flex flex-col overflow-hidden">
+          {/* Quick Custom-Sized Board Builder (אורך × רוחב × עובי במ"מ) */}
+          <div className="p-2 border-b border-slate-200 bg-amber-50/40 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold text-slate-800">
+                + קרש לפי מידה (מ"מ)
+              </span>
+              <select
+                value={customStockId}
+                onChange={(e) => setCustomStockId(e.target.value)}
+                className="bg-white border border-slate-200 rounded px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 outline-none"
+                title="גוון וסוג עץ"
+              >
+                <option value="pine-5x10">אורן</option>
+                <option value="oak-5x10">אלון</option>
+                <option value="ipe-2x14">איפאה</option>
+                <option value="sheet-birch-17">בירץ׳</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-4 gap-1 items-end">
+              <div>
+                <span className="text-[9px] text-slate-500 block">אורך</span>
+                <input
+                  type="number"
+                  min={40}
+                  max={4800}
+                  value={customLength}
+                  onChange={(e) => setCustomLength(Number(e.target.value) || 0)}
+                  className="w-full bg-white border border-slate-200 focus:border-amber-500 rounded px-1 py-1 text-[11px] font-mono font-bold text-center tabular-nums outline-none"
+                />
+              </div>
+              <div>
+                <span className="text-[9px] text-slate-500 block">רוחב</span>
+                <input
+                  type="number"
+                  min={15}
+                  max={1220}
+                  value={customWidth}
+                  onChange={(e) => setCustomWidth(Number(e.target.value) || 0)}
+                  className="w-full bg-white border border-slate-200 focus:border-amber-500 rounded px-1 py-1 text-[11px] font-mono font-bold text-center tabular-nums outline-none"
+                />
+              </div>
+              <div>
+                <span className="text-[9px] text-slate-500 block">עובי</span>
+                <input
+                  type="number"
+                  min={6}
+                  max={300}
+                  value={customThickness}
+                  onChange={(e) =>
+                    setCustomThickness(Number(e.target.value) || 0)
+                  }
+                  className="w-full bg-white border border-slate-200 focus:border-amber-500 rounded px-1 py-1 text-[11px] font-mono font-bold text-center tabular-nums outline-none"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  addCustomPart({
+                    length: customLength,
+                    width: customWidth,
+                    thickness: customThickness,
+                    stockId: customStockId,
+                  })
+                }
+                className="h-[26px] bg-amber-500 hover:bg-amber-600 active:scale-[0.98] text-white rounded text-[11px] font-bold transition cursor-pointer shadow-2xs"
+              >
+                הוסף
+              </button>
+            </div>
+          </div>
+
           <div className="grid grid-cols-3 gap-1 p-1.5 border-b border-slate-100 bg-white">
             {(
               [

@@ -1556,26 +1556,26 @@ export const LeftInspectorPanel: React.FC = () => {
                 ))}
               </select>
 
-              {/* Compact Numeric Dimensions Row */}
-              <div className="grid grid-cols-3 gap-1.5">
+              {/* Compact Numeric Dimensions Row (Length, Width, Thickness, Height Y) */}
+              <div className="grid grid-cols-4 gap-1">
                 <div>
                   <span className="text-[10px] text-slate-400 block">
                     אורך
                   </span>
                   <input
                     type="number"
-                    min={50}
+                    min={40}
                     max={4800}
                     value={Math.round(selectedPart.dimensions.length)}
                     onChange={(e) =>
                       updatePart(selectedPart.id, {
                         dimensions: {
                           ...selectedPart.dimensions,
-                          length: Math.max(50, Number(e.target.value) || 50),
+                          length: Math.max(40, Number(e.target.value) || 40),
                         },
                       })
                     }
-                    className="w-full bg-slate-50 border border-slate-200 focus:border-sky-500 rounded px-1.5 py-1 font-mono font-bold text-center outline-none"
+                    className="w-full bg-slate-50 border border-slate-200 focus:border-sky-500 rounded px-1 py-1 font-mono font-bold text-center tabular-nums outline-none"
                   />
                 </div>
                 <div>
@@ -1584,17 +1584,38 @@ export const LeftInspectorPanel: React.FC = () => {
                   </span>
                   <input
                     type="number"
-                    disabled={stock.category !== 'sheet'}
+                    min={15}
+                    max={1220}
                     value={Math.round(selectedPart.dimensions.width)}
                     onChange={(e) =>
                       updatePart(selectedPart.id, {
                         dimensions: {
                           ...selectedPart.dimensions,
-                          width: Math.max(30, Number(e.target.value) || 30),
+                          width: Math.max(15, Number(e.target.value) || 15),
                         },
                       })
                     }
-                    className="w-full bg-slate-50 disabled:opacity-55 border border-slate-200 rounded px-1.5 py-1 font-mono font-bold text-center outline-none"
+                    className="w-full bg-slate-50 border border-slate-200 focus:border-sky-500 rounded px-1 py-1 font-mono font-bold text-center tabular-nums outline-none"
+                  />
+                </div>
+                <div>
+                  <span className="text-[10px] text-slate-400 block">
+                    עובי
+                  </span>
+                  <input
+                    type="number"
+                    min={6}
+                    max={300}
+                    value={Math.round(selectedPart.dimensions.thickness)}
+                    onChange={(e) =>
+                      updatePart(selectedPart.id, {
+                        dimensions: {
+                          ...selectedPart.dimensions,
+                          thickness: Math.max(6, Number(e.target.value) || 6),
+                        },
+                      })
+                    }
+                    className="w-full bg-slate-50 border border-slate-200 focus:border-sky-500 rounded px-1 py-1 font-mono font-bold text-center tabular-nums outline-none"
                   />
                 </div>
                 <div>
@@ -1619,7 +1640,7 @@ export const LeftInspectorPanel: React.FC = () => {
                         ],
                       });
                     }}
-                    className="w-full bg-slate-50 border border-slate-200 focus:border-sky-500 rounded px-1.5 py-1 font-mono font-bold text-center outline-none"
+                    className="w-full bg-slate-50 border border-slate-200 focus:border-sky-500 rounded px-1 py-1 font-mono font-bold text-center tabular-nums outline-none"
                   />
                 </div>
               </div>
