@@ -197,8 +197,37 @@ export async function suggestProjectsFromScrapAI(options: {
         }`,
       },
     ],
-    temperature: 0.35,
-    enableThinking: true,
+    thinkingLevel: 'medium',
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        ideas: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              titleHe: { type: 'string' },
+              descriptionHe: { type: 'string' },
+              buildPromptHe: { type: 'string' },
+              estimatedUtilizationPct: { type: 'number' },
+              difficultyHe: { type: 'string' },
+              partsSummaryHe: { type: 'string' },
+            },
+            required: [
+              'id',
+              'titleHe',
+              'descriptionHe',
+              'buildPromptHe',
+              'estimatedUtilizationPct',
+              'difficultyHe',
+              'partsSummaryHe',
+            ],
+          },
+        },
+      },
+      required: ['ideas'],
+    },
   });
 
   const list: any[] = Array.isArray(parsed?.ideas) ? parsed.ideas : [];

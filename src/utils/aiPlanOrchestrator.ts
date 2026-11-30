@@ -35,15 +35,50 @@ const retiredModels = new Set<string>();
 
 function parseGeminiVersion(modelName: string): number {
   const m = modelName.toLowerCase().match(/gemini-(\d+(?:\.\d+)?)/);
-  if (!m) return modelName.includes('latest') ? 350 : 200;
+  if (!m) return modelName.includes('latest') ? 400 : 200;
   return Math.round(parseFloat(m[1]) * 100);
 }
 
+function isLegacyOrSpecialPurposeModel(name: string): boolean {
+  const l = name.toLowerCase();
+  if (!l.includes('gemini')) return true;
+  // Exclude deprecated / retiring generations (< 3.5, and retiring 3.6/3.7/3.8 flash)
+  if (
+    l.startsWith('gemini-1.') ||
+    l.startsWith('gemini-2.') ||
+    l.startsWith('gemini-3.0') ||
+    l.startsWith('gemini-3-flash') ||
+    l.startsWith('gemini-3.6') ||
+    l.startsWith('gemini-3.7') ||
+    l.startsWith('gemini-3.8')
+  ) {
+    return true;
+  }
+  // Exclude non-text/chat specialized endpoints
+  return (
+    l.includes('embedding') ||
+    l.includes('imagen') ||
+    l.includes('image') ||
+    l.includes('banana') ||
+    l.includes('omni') ||
+    l.includes('veo') ||
+    l.includes('tts') ||
+    l.includes('transcribe') ||
+    l.includes('audio') ||
+    l.includes('live') ||
+    l.includes('decision') ||
+    l.includes('robotics') ||
+    l.includes('computer-use') ||
+    l.includes('learnlm') ||
+    l.includes('aqa')
+  );
+}
+
 /**
- * Discovers Gemini models available on the user's API key and ranks them dynamically by version:
- * - Newest generation (`gemini-4.*` > `gemini-3.8-*` > `gemini-3.*` > `*-latest`) ALWAYS ranks first!
- * - `deep`: Pro & Thinking-capable models FIRST for 3D spatial `cad.*` code synthesis.
- * - `fast`: Snappy Flash models FIRST for clarifying questions & quick brainstorming, with automatic 429/404 fallback.
+ * Discovers current & future Gemini models dynamically, prioritizing Gemini 4+ frontier models:
+ * - `deep` ("דיוק מקסימלי"): `gemini-4-carbon` > `gemini-4-argon` > `gemini-4-neon` > `gemini-4-hydrogen` (plus any newer generation `gemini-5-*` automatically!).
+ * - `fast` ("מהיר"): `gemini-4-hydrogen` > `gemini-4-argon` > `gemini-3.5-flash-lite`.
+ * Never selects deprecated `1.5`/`2.0`/`2.5` or retiring `3.8` models.
  */
 export async function discoverSmartGeminiModels(
   apiKey: string
@@ -56,21 +91,18 @@ export async function discoverSmartGeminiModels(
     };
   }
 
-  const fallback: DiscoveredModelBuckets = {
+  const canonicalDefaults: DiscoveredModelBuckets = {
     deep: [
-      'gemini-3.8-pro',
-      'gemini-3.8-flash',
-      'gemini-pro-latest',
-      'gemini-flash-latest',
-      'gemini-3.1-pro-preview',
-      'gemini-2.5-pro',
+      'gemini-4-carbon',
+      'gemini-4-argon',
+      'gemini-4-hydrogen',
+      'gemini-3.5-flash-lite',
     ],
     fast: [
-      'gemini-3.8-flash',
-      'gemini-flash-latest',
-      'gemini-3.8-flash-lite',
-      'gemini-3.8-pro',
-      'gemini-2.5-flash',
+      'gemini-4-hydrogen',
+      'gemini-4-argon',
+      'gemini-3.5-flash-lite',
+      'gemini-4-carbon',
     ],
   };
 
@@ -80,71 +112,48 @@ export async function discoverSmartGeminiModels(
         cleanKey
       )}`
     );
-    if (!res.ok) return fallback;
+    if (!res.ok) return canonicalDefaults;
     const data = await res.json();
     const rawList: any[] = data?.models || [];
 
-    const usable = rawList
-      .filter((m) => {
-        const methods: string[] = m.supportedGenerationMethods || [];
-        const name = String(m.name || '').toLowerCase();
-        return (
-          methods.includes('generateContent') &&
-          name.includes('gemini') &&
-          !name.includes('embedding') &&
-          !name.includes('imagen') &&
-          !name.includes('image-generation') &&
-          !name.includes('omni') &&
-          !name.includes('veo') &&
-          !name.includes('tts') &&
-          !name.includes('audio') &&
-          !name.includes('live') &&
-          !name.includes('robotics') &&
-          !name.includes('computer-use') &&
-          !name.includes('learnlm') &&
-          !name.includes('aqa')
-        );
-      })
-      .map((m) => String(m.name).replace(/^models\//, ''));
-
-    if (usable.length === 0) return fallback;
+    const discovered = rawList
+      .map((m) => String(m.name || '').replace(/^models\//, ''))
+      .filter((name) => name && !isLegacyOrSpecialPurposeModel(name));
 
     const scoreDeep = (n: string): number => {
       const l = n.toLowerCase();
-      const ver = parseGeminiVersion(l); // e.g. 3.8 -> 380, 2.5 -> 250
-      const tierBonus = l.includes('pro')
-        ? 45
-        : l.includes('flash') && !l.includes('lite')
-        ? 20
-        : 0;
-      const penalty =
-        (/-\d{3}$/.test(l) ? -12 : 0) +
-        (l.includes('exp') ? -18 : 0) +
-        (l.includes('lite') ? -25 : 0);
+      const ver = parseGeminiVersion(l); // e.g. gemini-4-* -> 400, gemini-5-* -> 500
+      let tierBonus = 0;
+      if (l.includes('carbon')) tierBonus = 60;
+      else if (l.includes('argon')) tierBonus = 48;
+      else if (l.includes('neon')) tierBonus = 42;
+      else if (l.includes('pro')) tierBonus = 38;
+      else if (l.includes('hydrogen')) tierBonus = 30;
+      else if (l.includes('lite')) tierBonus = -25;
+      const penalty = (/-\d{3}$/.test(l) ? -12 : 0) + (l.includes('exp') ? -15 : 0);
       return ver + tierBonus + penalty;
     };
 
     const scoreFast = (n: string): number => {
       const l = n.toLowerCase();
       const ver = parseGeminiVersion(l);
-      const tierBonus =
-        l.includes('flash') && !l.includes('lite')
-          ? 45
-          : l.includes('flash-lite')
-          ? 28
-          : l.includes('pro')
-          ? 12
-          : 0;
-      const penalty = (/-\d{3}$/.test(l) ? -12 : 0) + (l.includes('exp') ? -18 : 0);
+      let tierBonus = 0;
+      if (l.includes('hydrogen')) tierBonus = 58;
+      else if (l.includes('argon')) tierBonus = 44;
+      else if (l.includes('flash-lite')) tierBonus = 52; // keeps 3.5-flash-lite competitive for fast tasks
+      else if (l.includes('flash')) tierBonus = 36;
+      else if (l.includes('carbon')) tierBonus = 15;
+      const penalty = (/-\d{3}$/.test(l) ? -12 : 0) + (l.includes('exp') ? -15 : 0);
       return ver + tierBonus + penalty;
     };
 
-    const deep = Array.from(new Set([...usable, ...fallback.deep])).sort(
-      (a, b) => scoreDeep(b) - scoreDeep(a)
-    );
-    const fast = Array.from(new Set([...usable, ...fallback.fast])).sort(
-      (a, b) => scoreFast(b) - scoreFast(a)
-    );
+    const deep = Array.from(
+      new Set([...canonicalDefaults.deep, ...discovered])
+    ).sort((a, b) => scoreDeep(b) - scoreDeep(a));
+
+    const fast = Array.from(
+      new Set([...canonicalDefaults.fast, ...discovered])
+    ).sort((a, b) => scoreFast(b) - scoreFast(a));
 
     cachedModels = { deep, fast };
     cachedKey = cleanKey;
@@ -153,7 +162,7 @@ export async function discoverSmartGeminiModels(
       fast: fast.filter((m) => !retiredModels.has(m)),
     };
   } catch {
-    return fallback;
+    return canonicalDefaults;
   }
 }
 
@@ -171,9 +180,30 @@ function extractJsonObject(rawText: string): any {
   return JSON.parse(slice);
 }
 
+function extractInteractionOutputText(data: any): string {
+  if (typeof data?.output_text === 'string' && data.output_text.trim()) {
+    return data.output_text;
+  }
+  const steps: any[] = Array.isArray(data?.steps) ? data.steps : [];
+  const textChunks: string[] = [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (step?.type === 'model_output' && Array.isArray(step.content)) {
+      const stepTexts = step.content
+        .filter((c: any) => typeof c?.text === 'string')
+        .map((c: any) => c.text);
+      textChunks.unshift(...stepTexts);
+    } else if (textChunks.length > 0) {
+      break;
+    }
+  }
+  return textChunks.join('');
+}
+
 /**
- * Calls Gemini with automatic model routing (`deep` Pro/Thinking vs `fast` Flash),
- * transparent fallback across 429/503/404/400 errors, and optional `thinkingConfig`.
+ * Calls the official Gemini Interactions API (`POST /v1beta/interactions`, `Api-Revision: 2026-05-20`)
+ * on Gemini 4 models (`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-hydrogen`, `gemini-3.5-flash-lite`)
+ * using `thinking_level` (no deprecated `temperature` or `thinking_budget`!) and `response_format` JSON schema.
  */
 export async function callGeminiSmartJson(options: {
   apiKey: string;
@@ -183,8 +213,8 @@ export async function callGeminiSmartJson(options: {
     | { text: string }
     | { inlineData: { mimeType: string; data: string } }
   >;
-  temperature?: number;
-  enableThinking?: boolean;
+  thinkingLevel?: 'low' | 'medium' | 'high';
+  jsonSchema?: Record<string, any>;
 }): Promise<{ parsed: any; modelUsed: string }> {
   const cleanKey = options.apiKey.trim();
   if (!cleanKey) {
@@ -194,8 +224,23 @@ export async function callGeminiSmartJson(options: {
   const buckets = await discoverSmartGeminiModels(cleanKey);
   const queue = [
     ...(options.tier === 'deep' ? buckets.deep : buckets.fast),
-  ].slice(0, 14);
+  ].slice(0, 10);
   const tried = new Set<string>();
+
+  // Convert multimodal parts to official Interactions API `input` blocks
+  const inputBlocks = options.userParts.map((part) => {
+    if ('text' in part) {
+      return { type: 'text', text: part.text };
+    }
+    return {
+      type: 'image',
+      data: part.inlineData.data,
+      mime_type: part.inlineData.mimeType,
+    };
+  });
+
+  const resolvedThinkingLevel: 'low' | 'medium' | 'high' =
+    options.thinkingLevel || (options.tier === 'deep' ? 'high' : 'low');
 
   let lastStatus = 0;
   let lastErrorMsg = '';
@@ -205,97 +250,85 @@ export async function callGeminiSmartJson(options: {
     if (tried.has(modelName) || retiredModels.has(modelName)) continue;
     tried.add(modelName);
 
-    const supportsThinking =
-      options.enableThinking && parseGeminiVersion(modelName) >= 250;
+    const requestBody: Record<string, any> = {
+      model: modelName,
+      store: false,
+      system_instruction: options.systemInstruction,
+      input: inputBlocks,
+      generation_config: {
+        thinking_level: resolvedThinkingLevel,
+        max_output_tokens: 32768,
+      },
+    };
 
-    const attemptConfigs = supportsThinking ? [true, false] : [false];
-
-    for (const withThinking of attemptConfigs) {
-      const generationConfig: Record<string, any> = {
-        responseMimeType: 'application/json',
-        temperature: options.temperature ?? 0.2,
+    if (options.jsonSchema) {
+      requestBody.response_format = {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: options.jsonSchema,
       };
-      if (withThinking) {
-        generationConfig.thinkingConfig = {
-          thinkingBudget: options.tier === 'deep' ? 4096 : 1024,
-        };
-      }
+    }
 
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(
-        cleanKey
-      )}`;
-
-      const res = await fetch(url, {
+    const res = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/interactions',
+      {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: options.systemInstruction }] },
-          contents: [{ role: 'user', parts: options.userParts }],
-          generationConfig,
-        }),
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        const candidateParts: any[] =
-          data?.candidates?.[0]?.content?.parts || [];
-        // Filter out internal thought parts (`thought: true`) if returned alongside JSON text
-        const textPart =
-          candidateParts.find(
-            (p) => typeof p?.text === 'string' && !p?.thought
-          ) || candidateParts.find((p) => typeof p?.text === 'string');
-
-        if (!textPart?.text) {
-          lastErrorMsg = 'לא התקבל פלט מהמודל';
-          break;
-        }
-        try {
-          const parsed = extractJsonObject(textPart.text);
-          return { parsed, modelUsed: modelName };
-        } catch (parseErr: any) {
-          lastErrorMsg = `שגיאת פענוח JSON (${modelName}): ${
-            parseErr?.message || ''
-          }`;
-          break;
-        }
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': cleanKey,
+          'Api-Revision': '2026-05-20',
+        },
+        body: JSON.stringify(requestBody),
       }
+    );
 
-      lastStatus = res.status;
-      try {
-        const errData = await res.json();
-        lastErrorMsg = errData?.error?.message || '';
-      } catch {
-        lastErrorMsg = '';
-      }
-
-      // If Google's error message explicitly recommends a newer model (e.g. `use models/gemini-3.8-flash`), prepend it immediately!
-      const suggestedMatch = lastErrorMsg.match(
-        /use\s+models\/(gemini-[a-z0-9.-]+)/i
-      );
-      if (suggestedMatch?.[1] && !tried.has(suggestedMatch[1])) {
-        queue.unshift(suggestedMatch[1]);
-      }
-
-      // Cache retired / unavailable 404 models so we never hit them again in this session
-      if (res.status === 404) {
-        retiredModels.add(modelName);
-        break;
-      }
-
-      // If 400 happened strictly because `thinkingConfig` isn't supported on this model variant, retry same model without thinkingConfig!
-      if (res.status === 400 && withThinking) {
+    if (res.ok) {
+      const data = await res.json();
+      const rawText = extractInteractionOutputText(data);
+      if (!rawText) {
+        lastErrorMsg = `לא התקבל פלט טקסט מהמודל (${modelName})`;
         continue;
       }
-
-      // Invalid API key — fail fast
-      if (res.status === 401 || res.status === 403) {
-        throw new Error(
-          `מפתח ה-API אינו תקין או חסר הרשאה (${res.status}): ${lastErrorMsg}`
-        );
+      try {
+        const parsed = extractJsonObject(rawText);
+        return { parsed, modelUsed: modelName };
+      } catch (parseErr: any) {
+        lastErrorMsg = `שגיאת פענוח JSON (${modelName}): ${
+          parseErr?.message || ''
+        }`;
+        continue;
       }
+    }
 
-      // Otherwise (429 quota, 503) move to next candidate model seamlessly
-      break;
+    lastStatus = res.status;
+    try {
+      const errData = await res.json();
+      lastErrorMsg = errData?.error?.message || '';
+    } catch {
+      lastErrorMsg = '';
+    }
+
+    // If an error recommends a replacement model ID, prepend it dynamically
+    const suggestedMatch = lastErrorMsg.match(
+      /(?:models\/|model\s+["']?)(gemini-[a-z0-9.-]+)/i
+    );
+    if (
+      suggestedMatch?.[1] &&
+      !tried.has(suggestedMatch[1]) &&
+      !isLegacyOrSpecialPurposeModel(suggestedMatch[1])
+    ) {
+      queue.unshift(suggestedMatch[1]);
+    }
+
+    if (res.status === 404) {
+      retiredModels.add(modelName);
+      continue;
+    }
+
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(
+        `מפתח ה-API אינו תקין או חסר הרשאה (${res.status}): ${lastErrorMsg}`
+      );
     }
   }
 
@@ -425,8 +458,28 @@ ${formatRoomConstraintContext(options.room, options.useRoomBounds)}`,
     tier: 'fast',
     systemInstruction: sys,
     userParts,
-    temperature: 0.2,
-    enableThinking: false,
+    thinkingLevel: 'low',
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        needsClarification: { type: 'boolean' },
+        carpenterGreetingHe: { type: 'string' },
+        questions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              questionHe: { type: 'string' },
+              options: { type: 'array', items: { type: 'string' } },
+              recommendedIndex: { type: 'integer' },
+            },
+            required: ['id', 'questionHe', 'options'],
+          },
+        },
+      },
+      required: ['needsClarification', 'carpenterGreetingHe', 'questions'],
+    },
   });
 
   const questions: AIClarifyingQuestion[] = Array.isArray(parsed?.questions)
@@ -571,13 +624,23 @@ USER'S NEW MODIFICATION REQUEST: "${options.userPrompt}"\n`
       ),
   });
 
+  const planJsonSchema = {
+    type: 'object',
+    properties: {
+      productName: { type: 'string' },
+      engineeringSummaryHe: { type: 'string' },
+      dslCode: { type: 'string' },
+    },
+    required: ['productName', 'engineeringSummaryHe', 'dslCode'],
+  };
+
   const firstGen = await callGeminiSmartJson({
     apiKey: options.apiKey,
     tier,
     systemInstruction: systemPrompt,
     userParts: initialParts,
-    temperature: 0.2,
-    enableThinking: true,
+    thinkingLevel: options.qualityMode === 'max' ? 'high' : 'medium',
+    jsonSchema: planJsonSchema,
   });
 
   let productName = String(
@@ -659,8 +722,8 @@ ${dslCode}
 Return the corrected JSON (\`productName\`, \`engineeringSummaryHe\`, \`dslCode\`) with 0 floating parts, 0 illegal collisions, and 100% valid \`cad.*\` calls.`,
           },
         ],
-        temperature: 0.15,
-        enableThinking: true,
+        thinkingLevel: options.qualityMode === 'max' ? 'high' : 'medium',
+        jsonSchema: planJsonSchema,
       });
 
       if (repairRes.parsed?.dslCode) {
@@ -771,8 +834,16 @@ ${dslCode}
         tier,
         systemInstruction: visionSys,
         userParts: visionParts,
-        temperature: 0.15,
-        enableThinking: options.qualityMode === 'max',
+        thinkingLevel: options.qualityMode === 'max' ? 'high' : 'low',
+        jsonSchema: {
+          type: 'object',
+          properties: {
+            passedVisual: { type: 'boolean' },
+            critiqueSummaryHe: { type: 'string' },
+            fixedDslCode: { type: 'string' },
+          },
+          required: ['passedVisual', 'critiqueSummaryHe', 'fixedDslCode'],
+        },
       });
 
       visionPassed = Boolean(vRes.parsed?.passedVisual);

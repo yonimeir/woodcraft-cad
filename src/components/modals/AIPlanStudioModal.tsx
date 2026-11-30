@@ -642,9 +642,10 @@ export const AIPlanStudioModal: React.FC<Props> = ({ isOpen, onClose }) => {
                       ? 'bg-slate-900 text-white shadow-2xs'
                       : 'text-slate-500 hover:text-slate-800'
                   }`}
+                  title="Gemini 4 Carbon / Argon — חשיבה הנדסית מרחבית עמוקה"
                 >
                   <Sparkles className="w-3 h-3 text-amber-400" />
-                  <span>דיוק מקסימלי (Pro)</span>
+                  <span>דיוק מקסימלי</span>
                 </button>
                 <button
                   type="button"
@@ -654,9 +655,10 @@ export const AIPlanStudioModal: React.FC<Props> = ({ isOpen, onClose }) => {
                       ? 'bg-slate-900 text-white shadow-2xs'
                       : 'text-slate-500 hover:text-slate-800'
                   }`}
+                  title="Gemini 4 Hydrogen — בנייה אינטראקטיבית מהירה"
                 >
                   <Zap className="w-3 h-3 text-sky-400" />
-                  <span>מהיר (Flash)</span>
+                  <span>מהיר</span>
                 </button>
               </div>
             )}
