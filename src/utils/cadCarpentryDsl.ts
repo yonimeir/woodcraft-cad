@@ -628,18 +628,40 @@ export function compileCadScript(
           : {}),
       });
 
-      // Apply vertical alignment offset for horizontal/near-horizontal beams
+      // Apply surface alignment offset:
+      // For 'flat' boards (seat slats, inclined backrests, tabletops), offset along perpendicular normal `uY` by `thickness/2`
+      // so both horizontal and angled boards rest with 0.0mm gap on their supports!
       if (opts.alignY === 'top' || opts.alignY === 'bottom') {
-        const b = getPartWorldBounds(part);
-        const halfVertical = b.size[1] / 2;
-        if (opts.alignY === 'top') {
-          part.position[1] = round1(part.position[1] - halfVertical);
+        if (mode === 'flat') {
+          const nUp = basis.uY.clone();
+          if (nUp.y < -0.05 || (Math.abs(nUp.y) <= 0.05 && nUp.z < 0)) {
+            nUp.negate();
+          }
+          const sign = opts.alignY === 'bottom' ? 1 : -1;
+          part.position[0] = round1(part.position[0] + nUp.x * (thickness / 2) * sign);
+          part.position[1] = round1(part.position[1] + nUp.y * (thickness / 2) * sign);
+          part.position[2] = round1(part.position[2] + nUp.z * (thickness / 2) * sign);
         } else {
-          part.position[1] = round1(part.position[1] + halfVertical);
+          const b = getPartWorldBounds(part);
+          const halfVertical = b.size[1] / 2;
+          if (opts.alignY === 'top') {
+            part.position[1] = round1(part.position[1] - halfVertical);
+          } else {
+            part.position[1] = round1(part.position[1] + halfVertical);
+          }
         }
       }
 
-      if (opts.floorMiter) {
+      // Auto-apply floor-flush miter on any angled leg whose foot starts/ends at Y=0 (unless explicitly disabled)
+      const isTiltedFloorLeg =
+        opts.floorMiter !== false &&
+        s.category !== 'hardware' &&
+        Math.min(from[1], to[1]) <= 4 &&
+        Math.max(from[1], to[1]) >= 180 &&
+        Math.abs(basis.uX.y) > 0.25 &&
+        Math.abs(basis.uX.y) < 0.992;
+
+      if (opts.floorMiter || isTiltedFloorLeg) {
         const { partUpdates } = computeFloorFlushMiter(part);
         Object.assign(part, partUpdates);
       }
@@ -1001,8 +1023,9 @@ export function compileCadScript(
 
     /**
      * Evenly distributes `count` slats/planks between a first board (`fromStart -> toStart`)
-     * and a last board (`fromEnd -> toEnd`). Works horizontally (decks/seats/shelves),
-     * vertically (fences/headboards), or on angled backrests/roofs!
+     * and a last board (`fromEnd -> toEnd`).
+     * Automatically computes the sweep-plane normal `(uSlat × uSweep)` so slats on angled backrests,
+     * vertical fences, or pitched roofs ALWAYS lie flat along the surface plane (never perpendicular blades!).
      */
     slatFill(
       namePrefixHe: string,
@@ -1017,16 +1040,61 @@ export function compileCadScript(
         mode?: 'flat' | 'edge';
         up?: Vec3Tuple;
         alignY?: 'center' | 'top' | 'bottom';
+        onSupport?: PartHandle | PartHandle[] | { parts: PartHandle[] };
         groupId?: string;
       }
     ): PartHandle[] {
       const s = resolveSmartStock(stockId);
       const gid = opts.groupId || ensureDefaultGroup();
       const mode: 'flat' | 'edge' = opts.mode || 'flat';
-      const spanDist = new THREE.Vector3(...opts.fromEnd).distanceTo(
-        new THREE.Vector3(...opts.fromStart)
+
+      const fStart: Vec3Tuple = [...opts.fromStart];
+      const tStart: Vec3Tuple = [...opts.toStart];
+      const fEnd: Vec3Tuple = [...opts.fromEnd];
+      const tEnd: Vec3Tuple = [...opts.toEnd];
+      let resolvedAlignY = opts.alignY;
+
+      // If `onSupport` is provided for horizontal slats, snap Y directly onto the support top surface with 0mm gap!
+      const supportHandles = extractHandles(opts.onSupport);
+      if (supportHandles.length > 0) {
+        let maxSupY = -Infinity;
+        for (const sh of supportHandles) {
+          syncHandleBounds(sh);
+          if (sh.topY > maxSupY) maxSupY = sh.topY;
+        }
+        if (Number.isFinite(maxSupY)) {
+          fStart[1] = maxSupY;
+          tStart[1] = maxSupY;
+          fEnd[1] = maxSupY;
+          tEnd[1] = maxSupY;
+          resolvedAlignY = 'bottom';
+        }
+      }
+
+      const vSlat = new THREE.Vector3(...tStart).sub(
+        new THREE.Vector3(...fStart)
       );
+      const vSweep = new THREE.Vector3(...fEnd).sub(
+        new THREE.Vector3(...fStart)
+      );
+      const spanDist = vSweep.length();
       const boardAcross = mode === 'flat' ? s.width : s.thickness;
+
+      // Compute exact surface normal of the `(vSlat, vSweep)` plane when `opts.up` is not explicitly given
+      let resolvedUp: Vec3Tuple | undefined = opts.up;
+      if (!resolvedUp && vSlat.lengthSq() > 1 && vSweep.lengthSq() > 1) {
+        const cross = new THREE.Vector3().crossVectors(
+          vSlat.clone().normalize(),
+          vSweep.clone().normalize()
+        );
+        if (cross.lengthSq() > 0.02) {
+          cross.normalize();
+          if (cross.y < -0.05 || (Math.abs(cross.y) <= 0.05 && cross.z < 0)) {
+            cross.negate();
+          }
+          resolvedUp = [cross.x, cross.y, cross.z];
+        }
+      }
 
       let count = opts.count ?? 0;
       if (!count || count < 1) {
@@ -1043,20 +1111,20 @@ export function compileCadScript(
       for (let i = 0; i < count; i++) {
         const t = count === 1 ? 0.5 : i / (count - 1);
         const f: Vec3Tuple = [
-          round1(opts.fromStart[0] + (opts.fromEnd[0] - opts.fromStart[0]) * t),
-          round1(opts.fromStart[1] + (opts.fromEnd[1] - opts.fromStart[1]) * t),
-          round1(opts.fromStart[2] + (opts.fromEnd[2] - opts.fromStart[2]) * t),
+          round1(fStart[0] + (fEnd[0] - fStart[0]) * t),
+          round1(fStart[1] + (fEnd[1] - fStart[1]) * t),
+          round1(fStart[2] + (fEnd[2] - fStart[2]) * t),
         ];
         const e: Vec3Tuple = [
-          round1(opts.toStart[0] + (opts.toEnd[0] - opts.toStart[0]) * t),
-          round1(opts.toStart[1] + (opts.toEnd[1] - opts.toStart[1]) * t),
-          round1(opts.toStart[2] + (opts.toEnd[2] - opts.toStart[2]) * t),
+          round1(tStart[0] + (tEnd[0] - tStart[0]) * t),
+          round1(tStart[1] + (tEnd[1] - tStart[1]) * t),
+          round1(tStart[2] + (tEnd[2] - tStart[2]) * t),
         ];
         out.push(
           cad.beamBetween(`${namePrefixHe} #${i + 1}`, s.id, f, e, {
             mode,
-            up: opts.up,
-            alignY: opts.alignY,
+            up: resolvedUp,
+            alignY: resolvedAlignY,
             groupId: gid,
           })
         );
@@ -1066,8 +1134,8 @@ export function compileCadScript(
 
     /**
      * High-craft A-Frame builder: always wide at the floor (`Y=0`, `±spreadZ/2`) and converging
-     * at the top apex (`[x, apexY, 0]`), with bisecting apex miter, floor-flush foot miters,
-     * and an optional horizontal cross-brace at `braceY`.
+     * at the top apex (`[x, apexY, 0]`), with bisecting apex miter, flat horizontal floor-flush feet,
+     * and an optional flush-mitered horizontal collar-tie brace at `braceY`.
      */
     aFrame(
       namePrefixHe: string,
@@ -1084,6 +1152,7 @@ export function compileCadScript(
       frontLeg: PartHandle;
       backLeg: PartHandle;
       brace?: PartHandle;
+      apexY: number;
       parts: PartHandle[];
     } {
       const s = resolveSmartStock(stockId);
@@ -1096,7 +1165,7 @@ export function compileCadScript(
         s.id,
         [opts.x, 0, halfZ],
         [opts.x, apexY, 0],
-        { mode: 'edge', groupId: gid }
+        { mode: 'edge', floorMiter: false, groupId: gid }
       );
 
       const backLeg = cad.beamBetween(
@@ -1104,15 +1173,15 @@ export function compileCadScript(
         s.id,
         [opts.x, 0, -halfZ],
         [opts.x, apexY, 0],
-        { mode: 'edge', groupId: gid }
+        { mode: 'edge', floorMiter: false, groupId: gid }
       );
 
-      // Apex bisecting miter joint (at `end` of both legs)
+      // 1. Apex bisecting miter joint (at `end` of both legs)
       const apexJoint = computeBisectingMiterJoint(frontLeg.part, backLeg.part);
       Object.assign(frontLeg.part, apexJoint.partAUpdates);
       Object.assign(backLeg.part, apexJoint.partBUpdates);
 
-      // Floor-flush miter at bottom feet (`start` of both legs)
+      // 2. Flat horizontal floor-flush miter at bottom feet (`start` of both legs)
       const floorF = computeFloorFlushMiter(frontLeg.part);
       if (floorF.partUpdates.miterStart) {
         frontLeg.part.miterStart = floorF.partUpdates.miterStart;
@@ -1135,8 +1204,13 @@ export function compileCadScript(
       let brace: PartHandle | undefined;
 
       if (opts.braceY && opts.braceY > 80 && opts.braceY < apexY - 120) {
-        const ratio = 1 - opts.braceY / apexY;
-        const zHalfAtBrace = halfZ * ratio + s.width * 0.35;
+        const legAngleRad = Math.atan2(halfZ, apexY);
+        const legAngleDeg = round1((legAngleRad * 180) / Math.PI);
+        const braceBotY = opts.braceY - s.width / 2;
+        const zOuterHalf = Math.max(
+          120,
+          halfZ * (1 - braceBotY / apexY) + (s.width * 0.48) / Math.cos(legAngleRad)
+        );
         const bx =
           opts.x +
           (opts.braceOffsetX !== undefined
@@ -1147,14 +1221,26 @@ export function compileCadScript(
         brace = cad.beamBetween(
           `${namePrefixHe} - קושרת רוחב`,
           s.id,
-          [bx, opts.braceY, -zHalfAtBrace],
-          [bx, opts.braceY, zHalfAtBrace],
-          { mode: 'edge', pocketHoles: true, groupId: gid }
+          [bx, opts.braceY, -zOuterHalf],
+          [bx, opts.braceY, zOuterHalf],
+          {
+            mode: 'edge',
+            miterBothDeg: legAngleDeg,
+            miterAxis: 'z',
+            pocketHoles: true,
+            groupId: gid,
+          }
         );
         list.push(brace);
       }
 
-      return { frontLeg, backLeg, brace, parts: list };
+      return {
+        frontLeg,
+        backLeg,
+        brace,
+        apexY: Math.max(frontLeg.topY, backLeg.topY),
+        parts: list,
+      };
     },
 
     /**
@@ -1470,7 +1556,7 @@ export function compileCadScript(
     },
 
     /**
-     * Declarative Carpentry Joinery between two parts:
+     * Declarative Carpentry Joinery between two parts (or groups/arrays of parts):
      * - 'miter': bisecting miter joint at meeting ends
      * - 'half-lap': paired 50%/50% cross-lap dado notches
      * - 'dado': full housing dado carved into `partA` by `partB`
@@ -1478,53 +1564,61 @@ export function compileCadScript(
      * - 'flush-trim': trims protruding tip of `partA` flush against `partB`
      */
     join(
-      partA: PartHandle,
-      partB: PartHandle,
+      targetA: PartHandle | PartHandle[] | { parts: PartHandle[] },
+      targetB: PartHandle | PartHandle[] | { parts: PartHandle[] },
       type: 'miter' | 'half-lap' | 'dado' | 'pocket' | 'flush-trim'
     ): void {
-      if (!partA?.part || !partB?.part || partA.id === partB.id) return;
+      const listA = extractHandles(targetA);
+      const listB = extractHandles(targetB);
+      if (listA.length === 0 || listB.length === 0) return;
 
-      if (type === 'miter') {
-        const res = computeBisectingMiterJoint(partA.part, partB.part);
-        Object.assign(partA.part, res.partAUpdates);
-        Object.assign(partB.part, res.partBUpdates);
-        syncHandleBounds(partA);
-        syncHandleBounds(partB);
-      } else if (type === 'half-lap') {
-        partA.part.dadoNotches.push({
-          id: `dado-${partA.id}-${partB.id}`,
-          cutterPartId: partB.id,
-          cutterPartName: partB.name,
-          mode: 'half',
-        });
-        partB.part.dadoNotches.push({
-          id: `dado-${partB.id}-${partA.id}`,
-          cutterPartId: partA.id,
-          cutterPartName: partA.name,
-          mode: 'half',
-        });
-      } else if (type === 'dado') {
-        partA.part.dadoNotches.push({
-          id: `dado-${partA.id}-${partB.id}`,
-          cutterPartId: partB.id,
-          cutterPartName: partB.name,
-          mode: 'full',
-        });
-      } else if (type === 'pocket') {
-        partA.part.pocketHoles = {
-          enabled: true,
-          ends: 'both',
-          face: 'back',
-          holesPerEdge: 2,
-        };
-      } else if (type === 'flush-trim') {
-        partA.part.jigsawCuts = partA.part.jigsawCuts || [];
-        partA.part.jigsawCuts.push({
-          id: `trim-${partA.id}-${partB.id}`,
-          type: 'trim-plane',
-          label: `חיתוך יישור מול ${partB.name}`,
-          referencePartId: partB.id,
-        });
+      for (const partA of listA) {
+        for (const partB of listB) {
+          if (!partA?.part || !partB?.part || partA.id === partB.id) continue;
+
+          if (type === 'miter') {
+            const res = computeBisectingMiterJoint(partA.part, partB.part);
+            Object.assign(partA.part, res.partAUpdates);
+            Object.assign(partB.part, res.partBUpdates);
+            syncHandleBounds(partA);
+            syncHandleBounds(partB);
+          } else if (type === 'half-lap') {
+            partA.part.dadoNotches.push({
+              id: `dado-${partA.id}-${partB.id}`,
+              cutterPartId: partB.id,
+              cutterPartName: partB.name,
+              mode: 'half',
+            });
+            partB.part.dadoNotches.push({
+              id: `dado-${partB.id}-${partA.id}`,
+              cutterPartId: partA.id,
+              cutterPartName: partA.name,
+              mode: 'half',
+            });
+          } else if (type === 'dado') {
+            partA.part.dadoNotches.push({
+              id: `dado-${partA.id}-${partB.id}`,
+              cutterPartId: partB.id,
+              cutterPartName: partB.name,
+              mode: 'full',
+            });
+          } else if (type === 'pocket') {
+            partA.part.pocketHoles = {
+              enabled: true,
+              ends: 'both',
+              face: 'back',
+              holesPerEdge: 2,
+            };
+          } else if (type === 'flush-trim') {
+            partA.part.jigsawCuts = partA.part.jigsawCuts || [];
+            partA.part.jigsawCuts.push({
+              id: `trim-${partA.id}-${partB.id}`,
+              type: 'trim-plane',
+              label: `חיתוך יישור מול ${partB.name}`,
+              referencePartId: partB.id,
+            });
+          }
+        }
       }
     },
 
@@ -1699,10 +1793,12 @@ Coordinate system (in millimeters):
      \`cad.placeOnTop('פלטה עליונה', 'sheet-pine-28', [legFL, legFR, legBL, legBR], { overhang: 25 });\`
    - 4-Sided Rectangular Frame:
      \`cad.frameRect('מסגרת מושב', 'pine-5x10', { x: 0, z: 0, y: 420, alignY: 'top', widthX: 1300, depthZ: 450, mode: 'edge', corner: 'miter' | 'butt' });\`
-   - Repeated Slats / Decking / Backrests / Shelves:
-     \`cad.slatFill('שלב מושב', 'pine-2.5x10', { count: 5, fromStart: [-600, 420, -180], toStart: [600, 420, -180], fromEnd: [-600, 420, 180], toEnd: [600, 420, 180], mode: 'flat', alignY: 'bottom' });\`
-   - True A-Frame Stand (wide at floor Y=0, converging at top apex Z=0 with auto apex & floor miters!):
-     \`const afL = cad.aFrame('חצובת שמאל', 'pine-5x10', { x: -W/2 + 120, spreadZ: D, apexY: H - 50, braceY: H * 0.36 });\`
+   - Repeated Slats / Decking / Backrests / Shelves (auto-aligns flat along angled backrests & snaps to \`onSupport\` with 0mm gap!):
+     \`cad.slatFill('שלב מושב', 'pine-2.5x10', { count: 5, fromStart: [-600, 0, -180], toStart: [600, 0, -180], fromEnd: [-600, 0, 180], toEnd: [600, 0, 180], mode: 'flat', onSupport: [seatFrameL, seatFrameR] });\`
+     \`cad.slatFill('שלב משענת גב', 'pine-2.5x10', { count: 4, fromStart: [-600, seatTopY + 80, backZ0], toStart: [600, seatTopY + 80, backZ0], fromEnd: [-600, seatTopY + 420, backZ1], toEnd: [600, seatTopY + 420, backZ1], mode: 'flat', alignY: 'bottom' });\`
+   - True A-Frame Stand (wide at floor Y=0 with flat horizontal floor-flush feet, converging at top apex Z=0!):
+     \`const afL = cad.aFrame('חצובת שמאל', 'pine-5x10', { x: -W/2 + 120, spreadZ: D, apexY: H, braceY: H * 0.35 });\`
+     To seat a top ridge beam deeply inside the A-Frame apex: place \`ridgeBeam\` at \`[x, afL.apexY, 0]\` with \`alignY: 'top'\` and call \`cad.join([afL.frontLeg, afL.backLeg], ridgeBeam, 'dado');\`!
    - Pitched Gable Roof:
      \`cad.pitchedRoof('גג משופע', 'sheet-birch-17', { x: 0, z: 0, eaveY: wallH, spanX: W, lengthZ: D, pitchDeg: 28, overhangX: 60, overhangZ: 60 });\`
    - Hardware (chains, ropes, rods, casters):

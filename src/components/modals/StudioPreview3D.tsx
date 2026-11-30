@@ -220,22 +220,23 @@ export const StudioPreview3D: React.FC<StudioPreview3DProps> = ({
           maxPolarAngle={Math.PI * 0.495}
         />
 
-        <ambientLight intensity={0.88} />
+        <ambientLight intensity={0.86} />
         <directionalLight
-          position={[420, 3400, 520]}
-          intensity={1.08}
+          position={[0, 4200, 0]}
+          intensity={0.58}
           castShadow
-          shadow-mapSize-width={1024}
-          shadow-mapSize-height={1024}
+          shadow-mapSize-width={2048}
+          shadow-mapSize-height={2048}
           shadow-camera-left={-2200}
           shadow-camera-right={2200}
           shadow-camera-top={2200}
           shadow-camera-bottom={-2200}
           shadow-camera-near={100}
           shadow-camera-far={7500}
-          shadow-bias={-0.0003}
+          shadow-bias={-0.00004}
         />
-        <directionalLight position={[-1500, 1300, -1400]} intensity={0.42} />
+        <directionalLight position={[1600, 2400, 1500]} intensity={0.62} />
+        <directionalLight position={[-1500, 1300, -1400]} intensity={0.38} />
 
         {/* Floor Surface + Subtle Shadow Receiver */}
         <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -1, 0]}>
@@ -244,13 +245,13 @@ export const StudioPreview3D: React.FC<StudioPreview3DProps> = ({
         </mesh>
         <mesh
           rotation={[-Math.PI / 2, 0, 0]}
-          position={[0, 0.25, 0]}
+          position={[0, 0.05, 0]}
           receiveShadow
         >
           <planeGeometry args={[5000, 5000]} />
           <shadowMaterial
             transparent
-            opacity={0.13}
+            opacity={0.14}
             color={THREE_COLOR_SLATE_DARK}
           />
         </mesh>

@@ -262,22 +262,24 @@ export const Viewport3D: React.FC = () => {
           />
         </GizmoHelper>
 
-        <ambientLight intensity={0.88} />
+        <ambientLight intensity={0.86} />
+        {/* Straight-overhead shadow caster so parts at Y=0 sit 100% flush on their shadow */}
         <directionalLight
-          position={[320, 3600, 320]}
-          intensity={1.1}
+          position={[0, 4200, 0]}
+          intensity={0.58}
           castShadow
           shadow-mapSize-width={2048}
           shadow-mapSize-height={2048}
-          shadow-camera-left={-1800}
-          shadow-camera-right={1800}
-          shadow-camera-top={1800}
-          shadow-camera-bottom={-1800}
+          shadow-camera-left={-2000}
+          shadow-camera-right={2000}
+          shadow-camera-top={2000}
+          shadow-camera-bottom={-2000}
           shadow-camera-near={100}
           shadow-camera-far={7500}
-          shadow-bias={-0.0003}
+          shadow-bias={-0.00004}
         />
-        <directionalLight position={[-1600, 1400, -1400]} intensity={0.45} />
+        <directionalLight position={[1800, 2600, 1600]} intensity={0.62} />
+        <directionalLight position={[-1600, 1400, -1400]} intensity={0.38} />
 
         {/* Tinkercad-Style Bright Light-Blue Workplane Surface & Floor Shadow Receiver */}
         <mesh
@@ -289,11 +291,11 @@ export const Viewport3D: React.FC = () => {
         </mesh>
         <mesh
           rotation={[-Math.PI / 2, 0, 0]}
-          position={[0, 0.2, 0]}
+          position={[0, 0.05, 0]}
           receiveShadow
         >
           <planeGeometry args={[3000, 3000]} />
-          <shadowMaterial transparent opacity={0.12} color="#0f172a" />
+          <shadowMaterial transparent opacity={0.14} color="#0f172a" />
         </mesh>
 
         <Grid

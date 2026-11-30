@@ -415,10 +415,40 @@ export function getPartWorldBounds(part: Part): WorldBounds {
     maxY = -Infinity,
     maxZ = -Infinity;
 
+  const T = part.dimensions.thickness;
+  const W = part.dimensions.width;
+
   for (const sx of [-1, 1]) {
     for (const sy of [-1, 1]) {
       for (const sz of [-1, 1]) {
-        const v = new THREE.Vector3(sx * hx, sy * hy, sz * hz)
+        let vx = sx * hx;
+        const vy = sy * hy;
+        const vz = sz * hz;
+
+        if (sx < 0 && part.miterStart.enabled && Math.abs(part.miterStart.angle) >= 0.1) {
+          const ang = Math.max(-75, Math.min(75, part.miterStart.angle));
+          const tanA = Math.tan(degToRad(ang));
+          if (part.miterStart.axis === 'z') {
+            const normZ = tanA >= 0 ? (vz + hz) / W : (hz - vz) / W;
+            vx = Math.min(hx - 5, -hx + normZ * W * Math.abs(tanA));
+          } else {
+            const normY = tanA >= 0 ? (vy + hy) / T : (hy - vy) / T;
+            vx = Math.min(hx - 5, -hx + normY * T * Math.abs(tanA));
+          }
+        }
+        if (sx > 0 && part.miterEnd.enabled && Math.abs(part.miterEnd.angle) >= 0.1) {
+          const ang = Math.max(-75, Math.min(75, part.miterEnd.angle));
+          const tanA = Math.tan(degToRad(ang));
+          if (part.miterEnd.axis === 'z') {
+            const normZ = tanA >= 0 ? (vz + hz) / W : (hz - vz) / W;
+            vx = Math.max(-hx + 5, hx - normZ * W * Math.abs(tanA));
+          } else {
+            const normY = tanA >= 0 ? (vy + hy) / T : (hy - vy) / T;
+            vx = Math.max(-hx + 5, hx - normY * T * Math.abs(tanA));
+          }
+        }
+
+        const v = new THREE.Vector3(vx, vy, vz)
           .applyQuaternion(quat)
           .add(center);
         corners.push(v);
@@ -908,17 +938,18 @@ export function computeFloorFlushMiter(part: Part): {
   const q = getPartQuaternion(part.rotation);
   const qInv = q.clone().invert();
   const nLocal = floorDownWorld.clone().applyQuaternion(qInv).normalize();
+  const denomX = Math.max(0.12, signX * nLocal.x);
 
   let axis: 'y' | 'z' = 'z';
   let angleDeg = 0;
 
   if (Math.abs(nLocal.z) >= Math.abs(nLocal.y)) {
     axis = 'z';
-    const rawAng = radToDeg(Math.atan2(nLocal.z, signX * Math.max(0.12, Math.abs(nLocal.x))));
+    const rawAng = radToDeg(Math.atan2(nLocal.z, denomX));
     angleDeg = Math.max(-75, Math.min(75, Math.round(rawAng * 10) / 10));
   } else {
     axis = 'y';
-    const rawAng = radToDeg(Math.atan2(nLocal.y, signX * Math.max(0.12, Math.abs(nLocal.x))));
+    const rawAng = radToDeg(Math.atan2(nLocal.y, denomX));
     angleDeg = Math.max(-75, Math.min(75, Math.round(rawAng * 10) / 10));
   }
 

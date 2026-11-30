@@ -31,32 +31,46 @@ export interface DiscoveredModelBuckets {
 
 let cachedModels: DiscoveredModelBuckets | null = null;
 let cachedKey = '';
+const retiredModels = new Set<string>();
+
+function parseGeminiVersion(modelName: string): number {
+  const m = modelName.toLowerCase().match(/gemini-(\d+(?:\.\d+)?)/);
+  if (!m) return modelName.includes('latest') ? 350 : 200;
+  return Math.round(parseFloat(m[1]) * 100);
+}
 
 /**
- * Discovers Gemini models available on the user's API key and ranks them properly:
+ * Discovers Gemini models available on the user's API key and ranks them dynamically by version:
+ * - Newest generation (`gemini-4.*` > `gemini-3.8-*` > `gemini-3.*` > `*-latest`) ALWAYS ranks first!
  * - `deep`: Pro & Thinking-capable models FIRST for 3D spatial `cad.*` code synthesis.
- * - `fast`: Snappy Flash models FIRST for clarifying questions & quick brainstorming, with automatic 429 fallback.
+ * - `fast`: Snappy Flash models FIRST for clarifying questions & quick brainstorming, with automatic 429/404 fallback.
  */
 export async function discoverSmartGeminiModels(
   apiKey: string
 ): Promise<DiscoveredModelBuckets> {
   const cleanKey = apiKey.trim();
   if (cachedModels && cachedKey === cleanKey) {
-    return cachedModels;
+    return {
+      deep: cachedModels.deep.filter((m) => !retiredModels.has(m)),
+      fast: cachedModels.fast.filter((m) => !retiredModels.has(m)),
+    };
   }
 
   const fallback: DiscoveredModelBuckets = {
     deep: [
-      'gemini-2.5-pro',
-      'gemini-2.5-flash',
-      'gemini-2.0-flash',
+      'gemini-3.8-pro',
+      'gemini-3.8-flash',
+      'gemini-pro-latest',
       'gemini-flash-latest',
+      'gemini-3.1-pro-preview',
+      'gemini-2.5-pro',
     ],
     fast: [
-      'gemini-2.5-flash',
-      'gemini-2.0-flash',
-      'gemini-2.5-flash-lite',
+      'gemini-3.8-flash',
       'gemini-flash-latest',
+      'gemini-3.8-flash-lite',
+      'gemini-3.8-pro',
+      'gemini-2.5-flash',
     ],
   };
 
@@ -80,6 +94,7 @@ export async function discoverSmartGeminiModels(
           !name.includes('embedding') &&
           !name.includes('imagen') &&
           !name.includes('image-generation') &&
+          !name.includes('omni') &&
           !name.includes('veo') &&
           !name.includes('tts') &&
           !name.includes('audio') &&
@@ -96,36 +111,47 @@ export async function discoverSmartGeminiModels(
 
     const scoreDeep = (n: string): number => {
       const l = n.toLowerCase();
-      if (l.includes('3.1-pro')) return 120;
-      if (l.includes('3-pro')) return 116;
-      if (l === 'gemini-2.5-pro') return 112;
-      if (l.includes('2.5-pro')) return 108;
-      if (l.includes('3-flash')) return 102;
-      if (l === 'gemini-2.5-flash') return 98;
-      if (l.includes('2.5-flash') && !l.includes('lite')) return 94;
-      if (l === 'gemini-2.0-flash') return 86;
-      if (l.includes('pro')) return 82;
-      if (l.includes('flash') && !l.includes('lite')) return 76;
-      return 55;
+      const ver = parseGeminiVersion(l); // e.g. 3.8 -> 380, 2.5 -> 250
+      const tierBonus = l.includes('pro')
+        ? 45
+        : l.includes('flash') && !l.includes('lite')
+        ? 20
+        : 0;
+      const penalty =
+        (/-\d{3}$/.test(l) ? -12 : 0) +
+        (l.includes('exp') ? -18 : 0) +
+        (l.includes('lite') ? -25 : 0);
+      return ver + tierBonus + penalty;
     };
 
     const scoreFast = (n: string): number => {
       const l = n.toLowerCase();
-      if (l.includes('3-flash') && !l.includes('lite')) return 110;
-      if (l === 'gemini-2.5-flash') return 106;
-      if (l === 'gemini-2.0-flash') return 100;
-      if (l === 'gemini-2.5-flash-lite') return 95;
-      if (l.includes('flash')) return 88;
-      if (l.includes('pro')) return 75;
-      return 50;
+      const ver = parseGeminiVersion(l);
+      const tierBonus =
+        l.includes('flash') && !l.includes('lite')
+          ? 45
+          : l.includes('flash-lite')
+          ? 28
+          : l.includes('pro')
+          ? 12
+          : 0;
+      const penalty = (/-\d{3}$/.test(l) ? -12 : 0) + (l.includes('exp') ? -18 : 0);
+      return ver + tierBonus + penalty;
     };
 
-    const deep = [...usable].sort((a, b) => scoreDeep(b) - scoreDeep(a));
-    const fast = [...usable].sort((a, b) => scoreFast(b) - scoreFast(a));
+    const deep = Array.from(new Set([...usable, ...fallback.deep])).sort(
+      (a, b) => scoreDeep(b) - scoreDeep(a)
+    );
+    const fast = Array.from(new Set([...usable, ...fallback.fast])).sort(
+      (a, b) => scoreFast(b) - scoreFast(a)
+    );
 
     cachedModels = { deep, fast };
     cachedKey = cleanKey;
-    return cachedModels;
+    return {
+      deep: deep.filter((m) => !retiredModels.has(m)),
+      fast: fast.filter((m) => !retiredModels.has(m)),
+    };
   } catch {
     return fallback;
   }
@@ -166,16 +192,21 @@ export async function callGeminiSmartJson(options: {
   }
 
   const buckets = await discoverSmartGeminiModels(cleanKey);
-  const candidates =
-    options.tier === 'deep' ? buckets.deep.slice(0, 7) : buckets.fast.slice(0, 6);
+  const queue = [
+    ...(options.tier === 'deep' ? buckets.deep : buckets.fast),
+  ].slice(0, 14);
+  const tried = new Set<string>();
 
   let lastStatus = 0;
   let lastErrorMsg = '';
 
-  for (const modelName of candidates) {
+  while (queue.length > 0) {
+    const modelName = queue.shift()!;
+    if (tried.has(modelName) || retiredModels.has(modelName)) continue;
+    tried.add(modelName);
+
     const supportsThinking =
-      options.enableThinking &&
-      (modelName.includes('2.5') || modelName.includes('3'));
+      options.enableThinking && parseGeminiVersion(modelName) >= 250;
 
     const attemptConfigs = supportsThinking ? [true, false] : [false];
 
@@ -237,6 +268,20 @@ export async function callGeminiSmartJson(options: {
         lastErrorMsg = '';
       }
 
+      // If Google's error message explicitly recommends a newer model (e.g. `use models/gemini-3.8-flash`), prepend it immediately!
+      const suggestedMatch = lastErrorMsg.match(
+        /use\s+models\/(gemini-[a-z0-9.-]+)/i
+      );
+      if (suggestedMatch?.[1] && !tried.has(suggestedMatch[1])) {
+        queue.unshift(suggestedMatch[1]);
+      }
+
+      // Cache retired / unavailable 404 models so we never hit them again in this session
+      if (res.status === 404) {
+        retiredModels.add(modelName);
+        break;
+      }
+
       // If 400 happened strictly because `thinkingConfig` isn't supported on this model variant, retry same model without thinkingConfig!
       if (res.status === 400 && withThinking) {
         continue;
@@ -249,7 +294,7 @@ export async function callGeminiSmartJson(options: {
         );
       }
 
-      // Otherwise (429 quota, 404, 503) move to next candidate model seamlessly
+      // Otherwise (429 quota, 503) move to next candidate model seamlessly
       break;
     }
   }
@@ -459,14 +504,15 @@ Your job is to design buildable, structurally sound, visually realistic 3D woode
 ${CAD_DSL_PROMPT_REFERENCE}
 
 CRITICAL ENGINEERING & VISUAL QUALITY MANDATES:
-1. REAL CARPENTRY TOPOLOGY:
-   - Tables/benches/cabinets/beds MUST have real structural legs/posts, perimeter aprons/rails (\`cad.spanInside\` or \`cad.frameRect\`), and properly supported tops/slats (\`cad.placeOnTop\` or \`cad.slatFill\`).
-   - Swings MUST use \`cad.aFrame(...)\` on left & right sides, a strong top carrier beam (\`pine-5x15\` on \`mode: 'edge'\`), a detailed suspended bench/seat assembly (seat frame, seat slats, angled backrest posts + backrest slats, armrests), and \`cad.hardware(..., 'hw-chain-steel', { from, to })\` connecting the bench cleanly up to the carrier beam!
+1. REAL CARPENTRY TOPOLOGY & ERGONOMICS:
+   - Tables/benches/cabinets/beds MUST have real structural legs/posts, perimeter aprons/rails (\`cad.spanInside\` or \`cad.frameRect\`), and properly supported tops/slats (\`cad.placeOnTop\` or \`cad.slatFill(..., { onSupport })\`).
+   - Swings MUST use \`cad.aFrame(...)\` on left & right sides (feet sit 100% flat on \`Y=0\`, never sharp spikes!), a strong top carrier beam (\`pine-5x15\` on \`mode: 'edge'\`, placed at \`y = afL.apexY\` with \`alignY: 'top'\` and deeply notched into the A-frame legs via \`cad.join([afL.frontLeg, afL.backLeg, ...], ridgeBeam, 'dado')\`), a comfortable suspended bench (seat bearers -> \`cad.slatFill\` with \`onSupport: [bearerL, bearerR]\` so seat slats have 0mm air gap -> backrest posts reclined 14°-18° backward -> \`cad.slatFill\` along the backrest posts with \`mode: 'flat'\` so backrest boards lie flat against the sitter's back, NEVER horizontal shelves poking into the back!), armrests, and \`cad.hardware(..., 'hw-chain-steel', { from, to })\`!
    - Shelving/cabinets/playhouses/workbenches/bars: use real panels (\`cad.panel\`) or posts + rails, back bracing against racking, kickplates/toekicks, and realistic human ergonomics (seat height ~430-460mm, dining/desk height ~740-760mm, workbench/bar height ~900-1050mm, pergola height ~2300-2600mm).
 2. ZERO FLOATING PARTS & ZERO ILLEGAL OVERLAPS:
    - Never guess nominal thicknesses! Query \`const s = cad.stock('pine-5x10')\` (\`thickness: 45, width: 95\`).
+   - Always pass \`onSupport: [...]\` on horizontal \`cad.slatFill\` or use \`cad.placeOnTop\` so seat/table boards NEVER float above their frame!
    - Use \`cad.spanInside(name, stock, postA, postB, ...)\` so cross-rails stop cleanly at post inner faces instead of colliding inside the post!
-   - When two beams intentionally cross in the same plane (e.g. cross-lap), call \`cad.join(a, b, 'half-lap')\`!
+   - When two beams intentionally cross or seat into an apex, call \`cad.join(a, b, 'half-lap' | 'dado')\`!
 3. PARAMETRIC SLIDERS & ASSEMBLY STEPS:
    - Always declare 3 to 6 meaningful \`cad.param(...)\` sliders at the top so every dimension scales dynamically without breaking joints!
    - Always organize parts into 3 to 6 logical \`cad.group('שם המכלול', () => { ... })\` blocks AND register \`cad.step('שלב 1: ...', '...', [...])\` in real bottom-up assembly order!
@@ -671,10 +717,11 @@ Colors correspond to sub-assembly groups in the bottom legend; tags like [p1] ma
 Verify against the user's request ("${options.userPrompt}"):
 1. Does the 3D object unmistakably look like a functional, upright, well-proportioned "${options.userPrompt}"?
 2. Check RIGHT SIDE VIEW & FRONT VIEW carefully:
-   - Are A-frame legs wide on the floor (Y=0) forming an 'A', NEVER an upside-down 'V'?
-   - Are seat backrests behind the seat tilting slightly back (never upside down or blocking the front)?
-   - Are roofs resting cleanly atop walls? Are shelves/slats horizontal and inside the frame?
-   - Are there stray protruding boards, missing critical elements, or collapsed proportions?
+   - Are A-frame legs wide on the floor (Y=0) forming an 'A' with flat horizontal feet (NO sharp bottom spikes!), NEVER an upside-down 'V'?
+   - Is the top ridge beam deeply seated inside the A-frame apex (not hovering barely at the tip)?
+   - Are backrest slats lying FLAT along the reclined backrest plane (comfortably supporting a human back), NEVER sticking out horizontally perpendicular to the backrest?
+   - Are seat/table slats resting directly on their support frame with ZERO air gap underneath?
+   - Are roofs resting cleanly atop walls, and are cross-braces trimmed flush without awkward sticking-out horns?
 
 If the model looks genuinely great, buildable, and faithful to the request, return:
 { "passedVisual": true, "critiqueSummaryHe": "משפט קצר בעברית המאשר שהמבנה והפרופורציות תקינים", "fixedDslCode": "" }
